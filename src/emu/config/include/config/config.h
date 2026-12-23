@@ -104,7 +104,7 @@ namespace eka2l1::config {
         std::uint32_t port_;
     };
 
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
     inline constexpr const char *default_cpu_backend = "ekalynx";
 #else
     inline constexpr const char *default_cpu_backend = "dynarmic";

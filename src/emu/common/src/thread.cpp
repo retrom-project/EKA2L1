@@ -23,6 +23,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#if EKA2L1_PLATFORM(WEB)
+#include <emscripten/threading.h>
+#endif
 #endif
 
 #if EKA2L1_PLATFORM(DARWIN)
@@ -118,7 +121,9 @@ namespace eka2l1::common {
     }
 #else
     void set_thread_name(const char *thread_name) {
-#if EKA2L1_PLATFORM(DARWIN)
+#if EKA2L1_PLATFORM(WEB)
+        emscripten_set_thread_name(pthread_self(), thread_name);
+#elif EKA2L1_PLATFORM(DARWIN)
         pthread_setname_np(thread_name);
 #else
         pthread_setname_np(pthread_self(), thread_name);

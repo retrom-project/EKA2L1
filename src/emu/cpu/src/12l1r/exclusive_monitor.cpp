@@ -17,6 +17,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <cpu/12l1r/exclusive_monitor.h>
 
 namespace eka2l1::arm::r12l1 {

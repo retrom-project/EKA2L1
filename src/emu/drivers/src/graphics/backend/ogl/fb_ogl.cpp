@@ -23,6 +23,8 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -102,7 +104,7 @@ namespace eka2l1::drivers {
 
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClearStencil(0);
-#ifdef EKA2L1_PLATFORM_ANDROID
+#if EKA2L1_PLATFORM(ANDROID) || EKA2L1_PLATFORM(WEB)
         glClearDepthf(0);
 #else
         glClearDepth(0);
@@ -233,7 +235,7 @@ namespace eka2l1::drivers {
             return false;
         }
 
-#ifdef EKA2L1_PLATFORM_ANDROID
+#if EKA2L1_PLATFORM(ANDROID) || EKA2L1_PLATFORM(WEB)
         GLenum draw_buffers[2] = { GL_NONE, GL_NONE };
         draw_buffers[attachment_id] = GL_COLOR_ATTACHMENT0 + attachment_id;
         glDrawBuffers(2, draw_buffers);

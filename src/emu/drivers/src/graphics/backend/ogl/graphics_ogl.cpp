@@ -34,6 +34,10 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
+#include <emscripten/eventloop.h>
+#include <emscripten/emscripten.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -139,6 +143,23 @@ namespace eka2l1::drivers {
         GLint minor_gl = 0;
         glGetIntegerv(GL_MAJOR_VERSION, &major_gl);
         glGetIntegerv(GL_MINOR_VERSION, &minor_gl);
+#if EKA2L1_PLATFORM(WEB)
+        web_proxy_queue_ = em_proxying_queue_create();
+        constexpr GLenum kUnmaskedRendererWebGL = 0x9246;
+        if (const auto *unmasked = reinterpret_cast<const char *>(glGetString(kUnmaskedRendererWebGL))) {
+            web_gl_renderer_ = unmasked;
+        }
+        glGetError();
+        if (web_gl_renderer_.empty()) {
+            if (const auto *renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER))) {
+                web_gl_renderer_ = renderer;
+            }
+        }
+        if (const auto *version = reinterpret_cast<const char *>(glGetString(GL_VERSION))) {
+            web_gl_version_ = version;
+        }
+        LOG_INFO(DRIVER_GRAPHICS, "WebGL2 context initialized: {} ({})", web_gl_version_, web_gl_renderer_);
+#endif
 
         if (!is_gles && (major_gl < 4)) {
             std::vector<std::string> GL_REQUIRED_EXTENSIONS = {
@@ -230,6 +251,13 @@ namespace eka2l1::drivers {
     }
 
     ogl_graphics_driver::~ogl_graphics_driver() {
+#if EKA2L1_PLATFORM(WEB)
+        release_gl_resources();
+        if (web_proxy_queue_) {
+            em_proxying_queue_destroy(web_proxy_queue_);
+            web_proxy_queue_ = nullptr;
+        }
+#else
         bmp_textures.clear();
         graphic_objects.clear();
 
@@ -245,7 +273,66 @@ namespace eka2l1::drivers {
         glDeleteVertexArrays(3, vao_to_del);
         glDeleteBuffers(3, vbo_to_del);
         glDeleteBuffers(2, ibo_to_del);
+#endif
     }
+
+#if EKA2L1_PLATFORM(WEB)
+    void ogl_graphics_driver::release_gl_resources() {
+        if (web_gl_released_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (context_) {
+            context_->make_current();
+        }
+        bmp_textures.clear();
+        graphic_objects.clear();
+
+        sprite_program.reset();
+        brush_program.reset();
+        mask_program.reset();
+        pen_program.reset();
+        upscale_program.reset();
+
+        if (sprite_vao || brush_vao || pen_vao) {
+            GLuint vao_to_del[3] = { sprite_vao, brush_vao, pen_vao };
+            GLuint vbo_to_del[3] = { sprite_vbo, brush_vbo, pen_vbo };
+            GLuint ibo_to_del[2] = { sprite_ibo, pen_ibo };
+            glDeleteVertexArrays(3, vao_to_del);
+            glDeleteBuffers(3, vbo_to_del);
+            glDeleteBuffers(2, ibo_to_del);
+            sprite_vao = brush_vao = pen_vao = 0;
+            sprite_vbo = brush_vbo = pen_vbo = 0;
+            sprite_ibo = pen_ibo = 0;
+        }
+        context_.reset();
+    }
+
+    static GLint web_swizzle_code(const channel_swizzle sw) {
+        switch (sw) {
+        case channel_swizzle::red: return 0;
+        case channel_swizzle::green: return 1;
+        case channel_swizzle::blue: return 2;
+        case channel_swizzle::alpha: return 3;
+        case channel_swizzle::zero: return 4;
+        case channel_swizzle::one: return 5;
+        default: return 0;
+        }
+    }
+
+    static void upload_web_swizzle(GLint location, const texture *tex) {
+        if (location < 0) {
+            return;
+        }
+        GLint sw[4] = { 0, 1, 2, 3 };
+        if (const auto *otex = dynamic_cast<const ogl_texture *>(tex)) {
+            const auto &s = otex->get_channel_swizzle();
+            for (int i = 0; i < 4; ++i) {
+                sw[i] = web_swizzle_code(s[i]);
+            }
+        }
+        glUniform4iv(location, 1, sw);
+    }
+#endif
 
     bool ogl_graphics_driver::support_extension(const graphics_driver_extension ext) {
         if (ext == graphics_driver_extension_glsl_es_100) {
@@ -382,6 +469,9 @@ namespace eka2l1::drivers {
         color_loc = sprite_program->get_uniform_location("u_color").value_or(-1);
         proj_loc = sprite_program->get_uniform_location("u_proj").value_or(-1);
         model_loc = sprite_program->get_uniform_location("u_model").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        tex_swizzle_loc = sprite_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
         in_position_loc = is_stricted() ? 0 : sprite_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc = is_stricted() ? 1 : sprite_program->get_attrib_location("in_texcoord").value_or(-1);
 
@@ -390,6 +480,9 @@ namespace eka2l1::drivers {
         model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
         texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
         pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        upscaled_tex_swizzle_loc = upscale_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
         in_position_loc_upscale = is_stricted() ? 0 : upscale_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc_upscale = is_stricted() ? 1 : upscale_program->get_attrib_location("in_texcoord").value_or(-1);
 
@@ -404,6 +497,10 @@ namespace eka2l1::drivers {
         source_loc_mask = mask_program->get_uniform_location("u_tex").value_or(-1);
         mask_loc_mask = mask_program->get_uniform_location("u_mask").value_or(-1);
         flat_blend_loc_mask = mask_program->get_uniform_location("u_flat").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        mask_tex_swizzle_loc = mask_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+        mask_mask_swizzle_loc = mask_program->get_uniform_location("u_mask_swizzle").value_or(-1);
+#endif
         in_position_loc_mask = is_stricted() ? 0 : mask_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc_mask = is_stricted() ? 1 : mask_program->get_attrib_location("in_texcoord").value_or(-1);
         
@@ -451,6 +548,9 @@ namespace eka2l1::drivers {
         model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
         texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
         pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        upscaled_tex_swizzle_loc = upscale_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
         in_position_loc_upscale = upscale_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc_upscale = upscale_program->get_attrib_location("in_texcoord").value_or(-1);
 
@@ -776,6 +876,9 @@ namespace eka2l1::drivers {
 
             glUniform2fv(texel_delta_upscaled_loc_, 1, texel_delta);
             glUniform2fv(pixel_delta_upscaled_loc_, 1, pixel_delta);
+#if EKA2L1_PLATFORM(WEB)
+            upload_web_swizzle(upscaled_tex_swizzle_loc, draw_texture);
+#endif
         } else {
             glUniformMatrix4fv((mask_draw_texture ? model_loc_mask : model_loc), 1, false, glm::value_ptr(model_matrix));
             glUniformMatrix4fv((mask_draw_texture ? proj_loc_mask : proj_loc), 1, false, glm::value_ptr(projection_matrix));
@@ -785,6 +888,14 @@ namespace eka2l1::drivers {
             } else {
                 glUniform4fv((mask_draw_texture ? color_loc_mask : color_loc), 1, color);
             }
+#if EKA2L1_PLATFORM(WEB)
+            if (mask_draw_texture) {
+                upload_web_swizzle(mask_tex_swizzle_loc, draw_texture);
+                upload_web_swizzle(mask_mask_swizzle_loc, mask_draw_texture);
+            } else {
+                upload_web_swizzle(tex_swizzle_loc, draw_texture);
+            }
+#endif
         }
 
         if (mask_draw_texture) {
@@ -925,15 +1036,15 @@ namespace eka2l1::drivers {
         if (vert_off == 0) {
             glDrawElements(prim_mode_to_gl_enum(prim_mode), count, data_format_to_gl_enum(val_type), reinterpret_cast<GLvoid *>(index_off_64));
         } else {
-#if EKA2L1_PLATFORM(IOS)
-            // ios_gl_loader's glDrawElementsBaseVertex stub drops the base vertex
-            // (GLES3.0 has no base-vertex draw). No caller passes a non-zero base
-            // today; surface it loudly if one ever does instead of silently
-            // rendering the wrong vertices.
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
+            // ios_gl_loader/web_gl_loader's glDrawElementsBaseVertex stub drops
+            // the base vertex (GLES3.0/WebGL2 has no base-vertex draw). No
+            // caller passes a non-zero base today; surface it loudly if one
+            // ever does instead of silently rendering the wrong vertices.
             static bool base_vertex_warned = false;
             if (!base_vertex_warned) {
                 base_vertex_warned = true;
-                LOG_ERROR(DRIVER_GRAPHICS, "draw_indexed with non-zero base vertex ({}) is unsupported on iOS; geometry will use the wrong vertices", vert_off);
+                LOG_ERROR(DRIVER_GRAPHICS, "draw_indexed with non-zero base vertex ({}) is unsupported on GLES3/WebGL2; geometry will use the wrong vertices", vert_off);
             }
 #endif
             glDrawElementsBaseVertex(prim_mode_to_gl_enum(prim_mode), count, data_format_to_gl_enum(val_type), reinterpret_cast<GLvoid *>(index_off_64), vert_off);
@@ -1901,6 +2012,9 @@ namespace eka2l1::drivers {
             return;
         }
         list_queue.push(list);
+#if EKA2L1_PLATFORM(WEB)
+        web_schedule_pump();
+#endif
     }
 
     void ogl_graphics_driver::display(command &cmd) {
@@ -2088,7 +2202,100 @@ namespace eka2l1::drivers {
         }
     }
 
+#if EKA2L1_PLATFORM(WEB)
+    void ogl_graphics_driver::web_schedule_pump() {
+        if (!web_worker_ready_.load(std::memory_order_acquire) || !web_proxy_queue_) {
+            return;
+        }
+        if (!web_pump_pending_.exchange(true, std::memory_order_acq_rel)) {
+            emscripten_proxy_async(web_proxy_queue_, web_worker_thread_, &ogl_graphics_driver::web_proxy_callback, this);
+        }
+    }
+
+    void ogl_graphics_driver::web_proxy_callback(void *arg) {
+        static_cast<ogl_graphics_driver *>(arg)->web_pump_commands();
+    }
+
+    void ogl_graphics_driver::web_timeout_callback(void *arg) {
+        auto *self = static_cast<ogl_graphics_driver *>(arg);
+        self->web_timeout_pending_.store(false, std::memory_order_release);
+        self->web_pump_commands();
+    }
+
+    void ogl_graphics_driver::web_finish_worker() {
+        web_worker_ready_.store(false, std::memory_order_release);
+        while (auto leftover = list_queue.try_pop()) {
+            delete[] leftover->base_;
+        }
+        release_gl_resources();
+        while (emscripten_runtime_keepalive_check()) {
+            emscripten_runtime_keepalive_pop();
+        }
+        pthread_exit(nullptr);
+    }
+
+    void ogl_graphics_driver::web_pump_commands() {
+        while (true) {
+            web_pump_pending_.store(false, std::memory_order_release);
+
+            if (should_stop.load(std::memory_order_acquire)) {
+                web_finish_worker();
+                return;
+            }
+
+            bool presented = false;
+            while (!should_stop.load(std::memory_order_acquire)) {
+                std::optional<command_list> list = list_queue.try_pop();
+                if (!list) {
+                    break;
+                }
+
+                for (std::size_t i = 0; i < list->size_; i++) {
+                    if (list->base_[i].opcode_ == graphics_driver_display) {
+                        presented = true;
+                    }
+                    dispatch(list->base_[i]);
+                }
+
+                delete[] list->base_;
+
+                if (presented) {
+                    break;
+                }
+            }
+
+            if (should_stop.load(std::memory_order_acquire)) {
+                web_finish_worker();
+                return;
+            }
+
+            if (presented) {
+                // Return control to the browser event loop so OffscreenCanvas commits
+                // the frame before any subsequent command list runs.
+                if (!list_queue.empty() && !web_timeout_pending_.exchange(true, std::memory_order_acq_rel)) {
+                    emscripten_set_timeout(&ogl_graphics_driver::web_timeout_callback, 0, this);
+                }
+                return;
+            }
+
+            if (list_queue.empty()) {
+                return;
+            }
+        }
+    }
+#endif
+
     void ogl_graphics_driver::run() {
+#if EKA2L1_PLATFORM(WEB)
+        web_worker_thread_ = pthread_self();
+        web_worker_ready_.store(true, std::memory_order_release);
+        emscripten_runtime_keepalive_push();
+        web_pump_commands();
+        if (should_stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        emscripten_exit_with_live_runtime();
+#else
         while (!should_stop) {
             std::optional<command_list> list = list_queue.pop();
 
@@ -2106,6 +2313,7 @@ namespace eka2l1::drivers {
 
             delete[] list->base_;
         }
+#endif
     }
 
     void ogl_graphics_driver::abort() {
@@ -2115,6 +2323,9 @@ namespace eka2l1::drivers {
             should_stop = true;
         }
         cond_.notify_all();
+#if EKA2L1_PLATFORM(WEB)
+        web_schedule_pump();
+#endif
     }
 
     void ogl_graphics_driver::wait_for(int *status) {

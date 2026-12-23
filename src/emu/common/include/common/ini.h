@@ -43,6 +43,7 @@
 
 #include <common/path_types.h>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>

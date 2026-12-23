@@ -25,6 +25,8 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -174,7 +176,7 @@ namespace eka2l1::drivers {
         drivers::texture_data_type converted_data_type = tex_data_type;
 
         auto *ogl_driver = static_cast<ogl_graphics_driver *>(driver);
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
         const bool use_bgra_internal_format = false;
 #else
         const bool use_bgra_internal_format = ogl_driver->is_stricted() && !ogl_driver->convert_bgra_uploads();
@@ -395,6 +397,12 @@ namespace eka2l1::drivers {
     }
 
     void ogl_texture::set_channel_swizzle(channel_swizzles swizz) {
+#if EKA2L1_PLATFORM(WEB)
+        // WebGL2 does not support GL_TEXTURE_SWIZZLE_* parameters. Store the
+        // logical swizzle here so the Web sprite shaders apply it in GLSL.
+        swizzles_ = swizz;
+        return;
+#else
         GLint swizz_gl[4];
 
         for (int i = 0; i < 4; i++) {
@@ -409,6 +417,7 @@ namespace eka2l1::drivers {
         glTexParameteri(bind_point, GL_TEXTURE_SWIZZLE_B, swizz_gl[2]);
         glTexParameteri(bind_point, GL_TEXTURE_SWIZZLE_A, swizz_gl[3]);
         unbind(nullptr);
+#endif
     }
 
     static GLenum get_binding_enum_dim(const int dim) {
@@ -698,9 +707,14 @@ namespace eka2l1::drivers {
 
         static const GLenum PARAMETERS[] = {
             GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T,
+#if !EKA2L1_PLATFORM(WEB)
             GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B, GL_TEXTURE_SWIZZLE_A,
+#endif
             GL_TEXTURE_BASE_LEVEL, GL_TEXTURE_MAX_LEVEL
         };
+#if EKA2L1_PLATFORM(WEB)
+        swizzles_ = source.swizzles_;
+#endif
         static constexpr std::size_t PARAMETER_COUNT = sizeof(PARAMETERS) / sizeof(PARAMETERS[0]);
 
         GLint values[PARAMETER_COUNT] = {};

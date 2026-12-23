@@ -20,6 +20,11 @@ if (EKA2L1_IOS)
     set(DRIVERS_HWRM_IOS_SRC
             include/drivers/hwrm/backend/vibration_ios.h
             src/hwrm/backend/vibration_ios.mm)
+elseif (EKA2L1_WEB)
+    set(DRIVERS_WEB_AUDIO_SRC
+            include/drivers/audio/backend/web/audio_ring_web.h
+            include/drivers/audio/backend/web/audio_web.h
+            src/audio/backend/web/audio_web.cpp)
 else()
     set(DRIVERS_CUBEB_SRC
             include/drivers/audio/backend/cubeb/audio_cubeb.h
@@ -63,6 +68,9 @@ set(DRIVERS_OGL_SRC
 if (EKA2L1_IOS)
     list(APPEND DRIVERS_OGL_SRC
         include/drivers/graphics/backend/ogl/ios_gl_loader.h)
+elseif (EKA2L1_WEB)
+    list(APPEND DRIVERS_OGL_SRC
+        include/drivers/graphics/backend/ogl/web_gl_loader.h)
 endif ()
 
 add_library(drivers
@@ -127,6 +135,7 @@ add_library(drivers
         src/sensor/sensor.cpp
         src/video/video.cpp
         ${DRIVERS_AUDIOUNIT_IOS_SRC}
+        ${DRIVERS_WEB_AUDIO_SRC}
         ${DRIVERS_CUBEB_SRC}
         ${DRIVERS_FFMPEG_SRC}
         ${DRIVERS_HWRM_IOS_SRC}
@@ -163,6 +172,8 @@ elseif (EKA2L1_IOS)
         include/drivers/sensor/backend/ios/controller_motion.h
         include/drivers/sensor/backend/ios/motion_override.h
         src/sensor/backend/ios/sensor_ios.mm)
+elseif (EKA2L1_WEB)
+    # Web frontend owns canvas/input/dialogs directly (no SDL2, no desktop emu_window).
 else()
     target_sources(drivers PRIVATE
         include/drivers/input/backend/emu_controller_sdl2.h
@@ -226,6 +237,11 @@ elseif(ANDROID)
         src/graphics/backend/context_egl_android.cpp
         src/graphics/backend/context_egl_android.h
     )
+elseif(EKA2L1_WEB)
+    target_sources(drivers PRIVATE
+        src/graphics/backend/context_web.cpp
+        src/graphics/backend/context_web.h
+    )
 else()
     find_package(X11 REQUIRED)
     find_package(OpenGL REQUIRED)
@@ -266,6 +282,8 @@ elseif (WIN32)
     target_link_libraries(drivers PRIVATE crypt32)
 elseif (ANDROID)
     target_sources(drivers PRIVATE src/network/tls_trust_android.cpp)
+elseif (EKA2L1_WEB)
+    target_sources(drivers PRIVATE src/network/tls_trust_web.cpp)
 else()
     find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Network)
     find_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Network)
@@ -293,6 +311,9 @@ if (EKA2L1_IOS)
         "-framework CoreVideo"
         "-framework CoreGraphics"
         "-framework ImageIO")
+elseif (EKA2L1_WEB)
+    # Web compiles directly against Emscripten's GLES3 headers via web_gl_loader.h
+    # and uses web_audio_driver (no glad, no cubeb, no SDL2).
 else()
     target_link_libraries(drivers PRIVATE cubeb glad)
 endif()
@@ -302,7 +323,7 @@ if (EKA2L1_HAVE_FFMPEG)
 endif()
 if (ANDROID)
     target_link_libraries(drivers PRIVATE android)
-elseif (NOT EKA2L1_IOS)
+elseif (NOT EKA2L1_IOS AND NOT EKA2L1_WEB)
     target_link_libraries(drivers PRIVATE SDL2)
 endif()
 

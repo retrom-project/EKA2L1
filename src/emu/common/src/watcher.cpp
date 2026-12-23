@@ -21,7 +21,9 @@
 #include <common/platform.h>
 #include <common/watcher.h>
 
-#if EKA2L1_PLATFORM(WIN32)
+#if EKA2L1_PLATFORM(WEB)
+#include "watcher_null.h"
+#elif EKA2L1_PLATFORM(WIN32)
 #include "watcher_win32.h"
 #else
 #if EKA2L1_PLATFORM(UNIX)

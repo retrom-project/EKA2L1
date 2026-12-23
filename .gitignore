@@ -1,5 +1,7 @@
 .vscode/*
-build/*
+# Web Stage 0 local build/emscripten caches
+.cache/
+web/dist/*
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json

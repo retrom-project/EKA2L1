@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "session.h"
+
+#include <common/algorithm.h>
+#include <common/cvt.h>
+#include <common/fileutils.h>
+#include <common/log.h>
+#include <common/path.h>
+#include <common/path_types.h>
+#include <common/thread.h>
+#include <common/virtualmem_web.h>
+#include <cpu/arm_factory.h>
+#include <drivers/itc.h>
+#include <kernel/kernel.h>
+#include <kernel/process.h>
+#include <package/manager.h>
+#include <services/applist/applist.h>
+#include <services/window/screen.h>
+#include <services/window/window.h>
+#include <system/devices.h>
+#include <system/installation/archive.h>
+#include <system/installation/rpkg.h>
+#include <utils/apacmd.h>
+#include <utils/panic.h>
+#include <vfs/vfs.h>
+
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#include <malloc.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <tuple>
+#include <vector>
+
+namespace eka2l1::web {
+    namespace {
+        std::unique_ptr<session> g_session;
+        std::mutex g_lifecycle_mutex;
+        std::atomic<std::uint32_t> g_next_cmd_id{ 1 };
+
+        // Scratch storage returned to JS callers on the main thread.
+        std::string g_stats_json_cache;
+
+        window_server *get_window_server(kernel_system *kern) {
+            if (!kern) {
+                return nullptr;
+            }
+            return reinterpret_cast<window_server *>(
+                kern->get_by_name<service::server>(
+                    get_winserv_name_by_epocver(kern->get_epoc_version())));
+        }
+
+        applist_server *get_applist_server(kernel_system *kern) {
+            if (!kern) {
+                return nullptr;
+            }
+            return reinterpret_cast<applist_server *>(
+                kern->get_by_name<service::server>(
+                    get_app_list_server_name_by_epocver(kern->get_epoc_version())));
+        }
+
+        void break_core_idling(session &st) {
+            if (st.sys) {
+                if (auto *kern = st.sys->get_kernel_system()) {
+                    kern->stop_cores_idling();
+                }
+            }
+        }
+
+        arm_emulator_type parse_cpu_backend(const std::string &name) {
+            if (name == "dyncom") {
+                return arm_emulator_type::dyncom;
+            }
+            return arm_emulator_type::ekalynx;
+        }
+
+        const char *cpu_backend_name(const arm_emulator_type type) {
+            switch (type) {
+            case arm_emulator_type::dyncom:
+                return "dyncom";
+            case arm_emulator_type::ekalynx:
+                return "ekalynx";
+            default:
+                return "unknown";
+            }
+        }
+
+        void install_required_rom_patches(session &st) {
+            if (!st.sys) {
+                return;
+            }
+            auto *io = st.sys->get_io_system();
+            const host_path patch_dir = runtime_resource_path(host_path{ "patch" });
+            const std::vector<std::tuple<guest_path, host_path, epocver>> patches = {
+                { guest_path(u"Z:\\sys\\bin\\goommonitor.dll"), host_path("goommonitor_general.dll"), epocver::epoc94 },
+                { guest_path(u"Z:\\sys\\bin\\avkonfep.dll"), host_path("avkonfep_general.dll"), epocver::epoc93fp1 }
+            };
+            for (const auto &entry : patches) {
+                if (st.sys->get_symbian_version_use() < std::get<2>(entry)) {
+                    continue;
+                }
+                auto dest_opt = io->get_raw_path(std::get<0>(entry));
+                if (!dest_opt.has_value()) {
+                    continue;
+                }
+                const host_path source = add_path(patch_dir, std::get<1>(entry));
+                const host_path dest(dest_opt.value());
+                if (!common::exists(source)) {
+                    continue;
+                }
+                const host_path backup(dest + ".bak");
+                if (common::exists(dest) && !common::exists(backup)) {
+                    common::move_file(dest, backup);
+                }
+                common::copy_file(source, dest, true);
+            }
+        }
+
+        void record_frame_presented(session &st, const int width, const int height, const int rotation, const int ui_rot) {
+            const double now_ms = emscripten_get_now();
+            bool notify_first = false;
+            bool notify_resize = false;
+            {
+                std::lock_guard<std::mutex> lock(st.stats.mutex);
+                if (st.stats.total_frames == 0) {
+                    notify_first = true;
+                }
+                if (st.stats.screen_width != width || st.stats.screen_height != height || st.stats.screen_rotation != rotation) {
+                    st.stats.screen_width = width;
+                    st.stats.screen_height = height;
+                    st.stats.screen_rotation = rotation;
+                    st.stats.ui_rotation = ui_rot;
+                    notify_resize = true;
+                }
+                if (st.stats.last_present_ms > 0.0 && !st.paused.load(std::memory_order_relaxed)) {
+                    const double dt = now_ms - st.stats.last_present_ms;
+                    if (dt > 0.0 && dt < 5000.0) {
+                        st.stats.intervals_ms[st.stats.interval_cursor] = dt;
+                        st.stats.interval_cursor = (st.stats.interval_cursor + 1) % frame_stats::kWindow;
+                        if (st.stats.interval_count < frame_stats::kWindow) {
+                            ++st.stats.interval_count;
+                        }
+                    }
+                }
+                st.stats.last_present_ms = now_ms;
+                ++st.stats.total_frames;
+
+                st.stats.timestamps_ms[st.stats.ts_head] = now_ms;
+                st.stats.ts_head = (st.stats.ts_head + 1) % st.stats.timestamps_ms.size();
+                if (st.stats.ts_count < st.stats.timestamps_ms.size()) {
+                    ++st.stats.ts_count;
+                }
+            }
+            if (notify_resize) {
+                emit_event("screen-mode",
+                    "{\"width\":" + std::to_string(width)
+                        + ",\"height\":" + std::to_string(height)
+                        + ",\"rotation\":" + std::to_string(rotation) + "}");
+            }
+            if (notify_first) {
+                emit_event("first-frame",
+                    "{\"width\":" + std::to_string(width)
+                        + ",\"height\":" + std::to_string(height) + "}");
+            }
+        }
+
+        void submit_screen_frame(session &st, epoc::screen *scr) {
+            if (!scr || !scr->screen_texture || !st.graphics || st.stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(st.present_mutex);
+            const int slot = st.present_slot;
+            st.graphics->wait_for(&st.present_status[slot]);
+            if (st.stop.load(std::memory_order_acquire)) {
+                return;
+            }
+
+            const auto &mode = scr->current_mode();
+            const vec2 mode_size = mode.size;
+            if (mode_size.x <= 0 || mode_size.y <= 0) {
+                return;
+            }
+
+            const int rotation = (scr->ui_rotation + st.user_rotation.load(std::memory_order_relaxed)) % 360;
+            vec2 output_size = mode_size;
+            if (rotation % 180 != 0) {
+                std::swap(output_size.x, output_size.y);
+            }
+
+            drivers::graphics_command_builder builder;
+            builder.set_swapchain_size(output_size);
+            builder.backup_state();
+            builder.bind_bitmap(0);
+            builder.set_feature(drivers::graphics_feature::cull, false);
+            builder.set_feature(drivers::graphics_feature::depth_test, false);
+            builder.set_feature(drivers::graphics_feature::blend, false);
+            builder.set_feature(drivers::graphics_feature::clipping, false);
+            builder.set_feature(drivers::graphics_feature::stencil_test, false);
+
+            rect viewport;
+            viewport.top = { 0, 0 };
+            viewport.size = output_size;
+            builder.set_viewport(viewport);
+            builder.clear({ 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f }, drivers::draw_buffer_bit_color_buffer);
+
+            rect src;
+            src.top = { 0, 0 };
+            src.size = mode_size * scr->display_scale_factor;
+
+            rect dest;
+            dest.top = { 0, 0 };
+            dest.size = output_size;
+
+            scr->set_native_scale_factor(st.graphics.get(), 1.0f, 1.0f);
+            scr->absolute_pos = { 0, 0 };
+
+            drivers::advance_draw_pos_around_origin(dest, rotation);
+            if (rotation % 180 != 0) {
+                std::swap(dest.size.x, dest.size.y);
+            }
+
+            std::uint32_t flags = 0;
+            if (scr->flags_ & epoc::screen::FLAG_SCREEN_UPSCALE_FACTOR_LOCK) {
+                flags |= drivers::bitmap_draw_flag_use_upscale_shader;
+            }
+
+            builder.set_texture_filter(scr->screen_texture, true, drivers::filter_option::nearest);
+            builder.set_texture_filter(scr->screen_texture, false, drivers::filter_option::nearest);
+            builder.draw_bitmap(scr->screen_texture, 0, dest, src, vec2(0, 0), static_cast<float>(rotation), flags);
+            builder.load_backup_state();
+
+            st.present_status[slot] = -100;
+            builder.present(&st.present_status[slot]);
+            auto commands = builder.retrieve_command_list();
+            st.graphics->submit_command_list(commands);
+            st.present_slot ^= 1;
+
+            record_frame_presented(st, output_size.x, output_size.y, rotation, scr->ui_rotation);
+        }
+
+        void spawn_graphics_worker(session &st) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            emscripten_pthread_attr_settransferredcanvases(&attr, "#canvas");
+
+            const int rc = pthread_create(&st.graphics_thread, &attr, [](void *arg) -> void * {
+                auto &s = *static_cast<session *>(arg);
+                common::set_thread_name("WebGraphics");
+                try {
+                    drivers::window_system_info info{};
+                    info.type = drivers::window_system_type::headless;
+                    info.render_surface = const_cast<char *>("#canvas");
+                    info.surface_width = 240;
+                    info.surface_height = 320;
+                    auto gfx = drivers::create_graphics_driver(drivers::graphic_api::opengl, info);
+                    if (!gfx) {
+                        throw std::runtime_error("WebGL2 graphics driver creation returned null");
+                    }
+                    auto *ogl = dynamic_cast<drivers::ogl_graphics_driver *>(gfx.get());
+                    if (ogl) {
+                        std::lock_guard<std::mutex> ilock(s.info_mutex);
+                        s.gl_renderer = ogl->web_gl_renderer();
+                        s.gl_version = ogl->web_gl_version();
+                    }
+                    gfx->set_display_hook([]() {});
+                    {
+                        std::lock_guard<std::mutex> lock(s.graphics_init_mutex);
+                        s.graphics = std::move(gfx);
+                        s.graphics_ready = true;
+                    }
+                    s.graphics_init_cv.notify_all();
+                    s.graphics->run();
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(s.graphics_init_mutex);
+                    s.graphics_error = std::current_exception();
+                    s.graphics_ready = true;
+                    s.graphics_init_cv.notify_all();
+                }
+                return nullptr;
+            }, &st);
+            pthread_attr_destroy(&attr);
+            if (rc != 0) {
+                throw std::runtime_error("Failed to spawn Web graphics pthread");
+            }
+            st.graphics_started = true;
+        }
+
+        void ensure_base_system(session &st, const arm_emulator_type cpu_type) {
+            st.mounted.store(false, std::memory_order_release);
+            st.winserv = nullptr;
+            st.running_thread_id = 0;
+            st.running_app_uid = 0;
+            st.needs_reboot_before_launch = false;
+            st.present_status[0] = 0;
+            st.present_status[1] = 0;
+            st.present_slot = 0;
+
+            st.sys.reset();
+
+            st.conf.storage = host_path("/data");
+            st.conf.cpu_backend = cpu_backend_name(cpu_type);
+            st.conf.cpu_load_save = true;
+            st.conf.enable_upnp = false;
+
+            system_create_components comp;
+            comp.conf_ = &st.conf;
+            comp.settings_ = st.settings.get();
+            comp.graphics_ = st.graphics.get();
+            comp.audio_ = st.audio.get();
+            comp.cache_root_ = host_path("/cache");
+
+            st.sys = std::make_unique<eka2l1::system>(comp);
+            st.sys->set_cpu_executor_type(cpu_type);
+            st.sys->startup();
+
+            {
+                std::lock_guard<std::mutex> ilock(st.info_mutex);
+                st.active_cpu_backend = cpu_backend_name(cpu_type);
+            }
+        }
+
+        std::string serialize_devices_json(session &st) {
+            if (!st.sys) {
+                return "{\"devices\":[]}";
+            }
+            auto *dvc = st.sys->get_device_manager();
+            if (!dvc) {
+                return "{\"devices\":[]}";
+            }
+            std::lock_guard<std::mutex> lock(dvc->lock);
+            const auto &devices = dvc->get_devices();
+            std::ostringstream out;
+            out << "{\"currentIndex\":" << dvc->get_current_index() << ",\"devices\":[";
+            for (std::size_t i = 0; i < devices.size(); ++i) {
+                if (i > 0) out << ",";
+                const auto &d = devices[i];
+                out << "{\"index\":" << i
+                    << ",\"firmwareCode\":" << json_escape(d.firmware_code)
+                    << ",\"model\":" << json_escape(d.model)
+                    << ",\"manufacturer\":" << json_escape(d.manufacturer)
+                    << ",\"epocVer\":" << static_cast<int>(d.ver)
+                    << ",\"defaultLanguage\":" << d.default_language_code
+                    << "}";
+            }
+            out << "]}";
+            return out.str();
+        }
+
+        std::string serialize_apps_json(session &st) {
+            if (!st.sys || !st.mounted.load(std::memory_order_acquire)) {
+                return "{\"apps\":[]}";
+            }
+            auto *applist = get_applist_server(st.sys->get_kernel_system());
+            if (!applist) {
+                return "{\"apps\":[]}";
+            }
+            applist->rescan_registries(st.sys->get_io_system());
+            auto &regs = applist->get_registerations();
+            std::ostringstream out;
+            out << "{\"apps\":[";
+            bool first = true;
+            for (auto &reg : regs) {
+                if (reg.mandatory_info.uid == 0) {
+                    continue;
+                }
+                if (!first) out << ",";
+                first = false;
+                const char drive_letter = static_cast<char>('A' + static_cast<int>(reg.land_drive));
+                std::string name = common::ucs2_to_utf8(reg.mandatory_info.long_caption.to_std_string(nullptr));
+                if (name.empty()) {
+                    name = common::ucs2_to_utf8(reg.mandatory_info.short_caption.to_std_string(nullptr));
+                }
+                const std::string app_path = common::ucs2_to_utf8(reg.mandatory_info.app_path.to_std_string(nullptr));
+                out << "{\"uid\":" << reg.mandatory_info.uid
+                    << ",\"uidHex\":\"0x" << std::hex << reg.mandatory_info.uid << std::dec << "\""
+                    << ",\"name\":" << json_escape(name)
+                    << ",\"drive\":\"" << drive_letter << "\""
+                    << ",\"path\":" << json_escape(app_path)
+                    << ",\"hidden\":" << (reg.caps.is_hidden ? "true" : "false")
+                    << "}";
+            }
+            out << "]}";
+            return out.str();
+        }
+
+        bool boot_device_internal(session &st, const std::uint32_t index, const std::string &cpu_name, std::string &err_out) {
+            const arm_emulator_type cpu_type = parse_cpu_backend(cpu_name.empty() ? st.conf.cpu_backend : cpu_name);
+            ensure_base_system(st, cpu_type);
+
+            auto *dvc = st.sys->get_device_manager();
+            if (!dvc || index >= dvc->total()) {
+                err_out = "Device index out of range (" + std::to_string(index) + "/"
+                    + std::to_string(dvc ? dvc->total() : 0) + ")";
+                return false;
+            }
+            if (!st.sys->set_device(static_cast<std::uint8_t>(index))) {
+                err_out = "set_device failed for index " + std::to_string(index);
+                return false;
+            }
+            st.conf.device = static_cast<int>(index);
+
+            std::string firmware_code;
+            std::string model;
+            {
+                std::lock_guard<std::mutex> lock(dvc->lock);
+                const auto &device = dvc->get_devices()[index];
+                firmware_code = device.firmware_code;
+                model = device.model;
+                const auto &langs = device.languages;
+                if (std::find(langs.begin(), langs.end(), st.conf.language) == langs.end()) {
+                    st.conf.language = device.default_language_code;
+                }
+            }
+
+            st.sys->mount_device_drives();
+            st.sys->mount(drive_z, drive_media::rom, host_path("/data/drives/z/"),
+                io_attrib_internal | io_attrib_write_protected);
+
+            if (st.graphics) {
+                st.sys->set_graphics_driver(st.graphics.get());
+            }
+            if (st.audio) {
+                st.sys->set_audio_driver(st.audio.get());
+            }
+
+            st.sys->initialize_user_parties();
+            install_required_rom_patches(st);
+            st.sys->get_packages()->load_registries();
+            st.sys->get_packages()->migrate_legacy_registries();
+
+            st.winserv = get_window_server(st.sys->get_kernel_system());
+            if (!st.winserv) {
+                err_out = "Window server unavailable after initialize_user_parties";
+                return false;
+            }
+            st.winserv->set_key_block_active(false);
+
+            for (auto *scr = st.winserv->get_screens(); scr; scr = scr->next) {
+                scr->add_screen_redraw_callback(&st, [](void *userdata, epoc::screen *target, bool /*is_dsa*/) {
+                    submit_screen_frame(*static_cast<session *>(userdata), target);
+                });
+                scr->set_screen_mode(st.winserv, st.graphics.get(), scr->crr_mode);
+            }
+
+            {
+                std::lock_guard<std::mutex> ilock(st.info_mutex);
+                st.active_firmware_code = firmware_code;
+                st.active_device_model = model;
+                st.device_is_touch = st.sys->get_symbian_version_use() >= epocver::epoc94;
+            }
+
+            {
+                std::lock_guard<std::mutex> slock(st.stats.mutex);
+                st.stats.total_frames = 0;
+                st.stats.last_present_ms = 0.0;
+                st.stats.interval_count = 0;
+                st.stats.interval_cursor = 0;
+                st.stats.ts_head = 0;
+                st.stats.ts_count = 0;
+            }
+
+            st.mounted.store(true, std::memory_order_release);
+            return true;
+        }
+
+        void deliver_inputs(session &st) {
+            std::deque<queued_input> batch;
+            {
+                std::lock_guard<std::mutex> lock(st.input_mutex);
+                batch.swap(st.input_queue);
+            }
+            if (!st.winserv || batch.empty()) {
+                return;
+            }
+            for (const auto &in : batch) {
+                drivers::input_event ev{};
+                if (in.is_touch) {
+                    ev.type_ = drivers::input_event_type::touch;
+                    ev.mouse_.mouse_id = static_cast<std::uint32_t>(in.code_or_id);
+                    ev.mouse_.button_ = drivers::mouse_button_left;
+                    ev.mouse_.pos_x_ = in.x;
+                    ev.mouse_.pos_y_ = in.y;
+                    ev.mouse_.pos_z_ = (in.state_or_action == 2) ? 0 : 1;
+                    ev.mouse_.raw_screen_pos_ = true;
+                    switch (in.state_or_action) {
+                    case 0: ev.mouse_.action_ = drivers::mouse_action_press; break;
+                    case 1: ev.mouse_.action_ = drivers::mouse_action_repeat; break;
+                    default: ev.mouse_.action_ = drivers::mouse_action_release; break;
+                    }
+                } else {
+                    ev.type_ = drivers::input_event_type::key_raw;
+                    ev.key_.code_ = in.code_or_id;
+                    ev.key_.state_ = in.state_or_action ? drivers::key_state::pressed : drivers::key_state::released;
+                }
+                st.winserv->queue_input_from_driver(ev);
+            }
+        }
+
+        void execute_command(session &st, const queued_command &cmd) {
+            try {
+                switch (cmd.kind) {
+                case command_kind::install_rom: {
+                    if (!st.sys) {
+                        ensure_base_system(st, parse_cpu_backend(st.conf.cpu_backend));
+                    }
+                    const auto err = loader::install_rom_with_optional_rpkg(
+                        st.sys->get_device_manager(),
+                        host_path(cmd.arg1),
+                        host_path(cmd.arg2),
+                        host_path("/data/roms/"),
+                        host_path("/data/drives/z/"),
+                        true,
+                        nullptr,
+                        nullptr);
+                    if (err != device_installation_none && err != device_installation_already_exist) {
+                        emit_command_result(cmd.id, false,
+                            "{\"error\":\"ROM/RPKG install failed\",\"code\":" + std::to_string(static_cast<int>(err)) + "}");
+                        return;
+                    }
+                    st.sys->get_device_manager()->save_devices();
+                    emit_command_result(cmd.id, true, serialize_devices_json(st));
+                    return;
+                }
+
+                case command_kind::install_archive: {
+                    if (!st.sys) {
+                        ensure_base_system(st, parse_cpu_backend(st.conf.cpu_backend));
+                    }
+                    const auto err = loader::install_archive(
+                        st.sys->get_device_manager(),
+                        host_path(cmd.arg1),
+                        host_path("/data/roms/"),
+                        host_path("/data/drives/z/"),
+                        true,
+                        nullptr,
+                        nullptr);
+                    if (err != device_installation_none && err != device_installation_already_exist) {
+                        emit_command_result(cmd.id, false,
+                            "{\"error\":\"Firmware archive install failed\",\"code\":" + std::to_string(static_cast<int>(err)) + "}");
+                        return;
+                    }
+                    st.sys->get_device_manager()->save_devices();
+                    emit_command_result(cmd.id, true, serialize_devices_json(st));
+                    return;
+                }
+
+                case command_kind::boot_device: {
+                    std::string err_msg;
+                    if (!boot_device_internal(st, cmd.num1, cmd.arg1, err_msg)) {
+                        emit_command_result(cmd.id, false, "{\"error\":" + json_escape(err_msg) + "}");
+                        return;
+                    }
+                    std::string cpu_name;
+                    std::string fw_code;
+                    std::string model;
+                    bool is_touch = false;
+                    {
+                        std::lock_guard<std::mutex> ilock(st.info_mutex);
+                        cpu_name = st.active_cpu_backend;
+                        fw_code = st.active_firmware_code;
+                        model = st.active_device_model;
+                        is_touch = st.device_is_touch;
+                    }
+                    const std::string payload = "{\"deviceIndex\":" + std::to_string(cmd.num1)
+                        + ",\"firmwareCode\":" + json_escape(fw_code)
+                        + ",\"model\":" + json_escape(model)
+                        + ",\"cpuBackend\":" + json_escape(cpu_name)
+                        + ",\"isTouch\":" + (is_touch ? "true" : "false") + "}";
+                    emit_command_result(cmd.id, true, payload);
+                    return;
+                }
+
+                case command_kind::install_package: {
+                    if (!st.sys || !st.mounted.load(std::memory_order_acquire)) {
+                        emit_command_result(cmd.id, false, "{\"error\":\"Boot a device before installing packages\"}");
+                        return;
+                    }
+                    const drive_number drv = (cmd.num1 == 0) ? drive_c : drive_e;
+                    const auto res = st.sys->get_packages()->install_package(
+                        host_path(cmd.arg1), drv, nullptr, nullptr, true, false);
+                    if (res != package::installation_result_success) {
+                        emit_command_result(cmd.id, false,
+                            "{\"error\":\"SIS installation failed\",\"code\":" + std::to_string(static_cast<int>(res)) + "}");
+                        return;
+                    }
+                    emit_command_result(cmd.id, true, serialize_apps_json(st));
+                    return;
+                }
+
+                case command_kind::install_ngage_card: {
+                    if (!st.sys || !st.mounted.load(std::memory_order_acquire)) {
+                        emit_command_result(cmd.id, false, "{\"error\":\"Boot a device before installing N-Gage cards\"}");
+                        return;
+                    }
+                    std::string found_name;
+                    const auto res = st.sys->install_ngage_game_card(
+                        host_path(cmd.arg1),
+                        [&found_name](std::string name) { found_name = std::move(name); },
+                        nullptr);
+                    if (res != ngage_game_card_install_success) {
+                        emit_command_result(cmd.id, false,
+                            "{\"error\":\"N-Gage card install failed\",\"code\":" + std::to_string(static_cast<int>(res)) + "}");
+                        return;
+                    }
+                    emit_command_result(cmd.id, true, serialize_apps_json(st));
+                    return;
+                }
+
+                case command_kind::list_devices: {
+                    if (!st.sys) {
+                        ensure_base_system(st, parse_cpu_backend(st.conf.cpu_backend));
+                    }
+                    emit_command_result(cmd.id, true, serialize_devices_json(st));
+                    return;
+                }
+
+                case command_kind::list_apps: {
+                    emit_command_result(cmd.id, true, serialize_apps_json(st));
+                    return;
+                }
+
+                case command_kind::launch_app: {
+                    if (!st.sys || !st.mounted.load(std::memory_order_acquire)) {
+                        emit_command_result(cmd.id, false, "{\"error\":\"No booted device\"}");
+                        return;
+                    }
+                    if (st.needs_reboot_before_launch || st.running_thread_id != 0) {
+                        std::string err_msg;
+                        if (!boot_device_internal(st, static_cast<std::uint32_t>(std::max(0, st.conf.device)),
+                                st.conf.cpu_backend, err_msg)) {
+                            emit_command_result(cmd.id, false, "{\"error\":" + json_escape("Reboot failed: " + err_msg) + "}");
+                            return;
+                        }
+                    }
+
+                    auto *applist = get_applist_server(st.sys->get_kernel_system());
+                    if (!applist) {
+                        emit_command_result(cmd.id, false, "{\"error\":\"AppList server unavailable\"}");
+                        return;
+                    }
+                    applist->rescan_registries(st.sys->get_io_system());
+
+                    std::uint32_t target_uid = cmd.num1;
+                    if (target_uid == 0) {
+                        // Pick the first visible app on drive E if UID is omitted.
+                        for (const auto &reg : applist->get_registerations()) {
+                            if (reg.land_drive == drive_e && reg.mandatory_info.uid != 0
+                                && !reg.caps.is_hidden) {
+                                target_uid = reg.mandatory_info.uid;
+                                break;
+                            }
+                        }
+                    }
+
+                    auto *reg = applist->get_registration(target_uid);
+                    if (!reg) {
+                        emit_command_result(cmd.id, false,
+                            "{\"error\":\"Application UID not found\",\"uid\":" + std::to_string(target_uid) + "}");
+                        return;
+                    }
+
+                    epoc::apa::command_line args;
+                    args.launch_cmd_ = epoc::apa::command_create;
+                    kernel::uid thread_id = 0;
+                    const std::uint64_t generation = st.launch_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+                    if (!applist->launch_app(*reg, args, &thread_id, [&st, generation, target_uid](kernel::process *pr) {
+                        if (st.launch_generation.load(std::memory_order_acquire) != generation) {
+                            return;
+                        }
+                        st.running_thread_id = 0;
+                        st.needs_reboot_before_launch = true;
+                        std::string category;
+                        std::string desc;
+                        int exit_type = 0;
+                        std::int32_t reason = 0;
+                        if (pr) {
+                            exit_type = static_cast<int>(pr->get_exit_type());
+                            reason = pr->get_exit_reason();
+                            category = common::ucs2_to_utf8(pr->get_exit_category());
+                            if (auto d = epoc::get_panic_description(category, reason)) {
+                                desc = *d;
+                            }
+                        }
+                        emit_event("app-exited",
+                            "{\"uid\":" + std::to_string(target_uid)
+                                + ",\"exitType\":" + std::to_string(exit_type)
+                                + ",\"reason\":" + std::to_string(reason)
+                                + ",\"category\":" + json_escape(category)
+                                + ",\"description\":" + json_escape(desc) + "}");
+                    })) {
+                        emit_command_result(cmd.id, false, "{\"error\":\"launch_app returned false\"}");
+                        return;
+                    }
+
+                    st.running_thread_id = thread_id;
+                    st.running_app_uid = target_uid;
+                    st.needs_reboot_before_launch = false;
+
+                    if (st.winserv) {
+                        if (auto *scr = st.winserv->get_screens()) {
+                            submit_screen_frame(st, scr);
+                        }
+                    }
+
+                    emit_command_result(cmd.id, true,
+                        "{\"uid\":" + std::to_string(target_uid)
+                            + ",\"threadId\":" + std::to_string(thread_id) + "}");
+                    return;
+                }
+
+                case command_kind::stop_app: {
+                    if (st.sys && st.mounted.load(std::memory_order_acquire)) {
+                        std::string err_msg;
+                        boot_device_internal(st, static_cast<std::uint32_t>(std::max(0, st.conf.device)),
+                            st.conf.cpu_backend, err_msg);
+                    }
+                    emit_command_result(cmd.id, true, "{\"stopped\":true}");
+                    return;
+                }
+
+                case command_kind::shutdown: {
+                    st.stop.store(true, std::memory_order_release);
+                    emit_command_result(cmd.id, true, "{\"shutdown\":true}");
+                    return;
+                }
+                }
+            } catch (const std::exception &ex) {
+                emit_command_result(cmd.id, false, "{\"error\":" + json_escape(ex.what()) + "}");
+            } catch (...) {
+                emit_command_result(cmd.id, false, "{\"error\":\"Unknown C++ exception\"}");
+            }
+        }
+
+        void os_worker_loop(session &st) {
+            common::set_thread_name("EKA2L1OS");
+            // Wait off the browser main thread for the graphics worker to finish
+            // creating the OffscreenCanvas WebGL2 context.
+            {
+                std::unique_lock<std::mutex> lock(st.graphics_init_mutex);
+                st.graphics_init_cv.wait(lock, [&st]() {
+                    return st.graphics_ready || st.stop.load(std::memory_order_acquire);
+                });
+            }
+            if (st.stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (st.graphics_error) {
+                try {
+                    std::rethrow_exception(st.graphics_error);
+                } catch (const std::exception &ex) {
+                    emit_event("error", "{\"message\":" + json_escape(ex.what()) + "}");
+                } catch (...) {
+                    emit_event("error", "{\"message\":\"Unknown graphics initialization error\"}");
+                }
+                return;
+            }
+
+            std::string renderer, version;
+            {
+                std::lock_guard<std::mutex> ilock(st.info_mutex);
+                renderer = st.gl_renderer;
+                version = st.gl_version;
+            }
+            emit_event("ready",
+                "{\"glRenderer\":" + json_escape(renderer)
+                    + ",\"glVersion\":" + json_escape(version)
+                    + ",\"defaultCpu\":" + json_escape(config::default_cpu_backend) + "}");
+
+            while (!st.stop.load(std::memory_order_acquire)) {
+                // Drain queued control commands between OS ticks.
+                while (!st.stop.load(std::memory_order_acquire)) {
+                    queued_command cmd;
+                    bool has_cmd = false;
+                    {
+                        std::lock_guard<std::mutex> lock(st.cmd_mutex);
+                        if (!st.cmd_queue.empty()) {
+                            cmd = std::move(st.cmd_queue.front());
+                            st.cmd_queue.pop_front();
+                            has_cmd = true;
+                        }
+                    }
+                    if (!has_cmd) {
+                        break;
+                    }
+                    execute_command(st, cmd);
+                }
+
+                if (st.stop.load(std::memory_order_acquire)) {
+                    break;
+                }
+
+                process_dialog_replies();
+
+                if (!st.mounted.load(std::memory_order_acquire) || !st.sys) {
+                    std::unique_lock<std::mutex> lock(st.cmd_mutex);
+                    st.cmd_cv.wait_for(lock, std::chrono::milliseconds(16), [&st]() {
+                        return st.stop.load(std::memory_order_acquire) || !st.cmd_queue.empty();
+                    });
+                    continue;
+                }
+
+                deliver_inputs(st);
+
+                if (st.paused.load(std::memory_order_acquire)) {
+                    st.sys->pause();
+                    if (st.audio) {
+                        st.audio->suspend();
+                    }
+                    emit_event("paused", "{}");
+                    while (st.paused.load(std::memory_order_acquire) && !st.stop.load(std::memory_order_acquire)) {
+                        std::unique_lock<std::mutex> lock(st.cmd_mutex);
+                        st.cmd_cv.wait_for(lock, std::chrono::milliseconds(16), [&st]() {
+                            return st.stop.load(std::memory_order_acquire)
+                                || !st.paused.load(std::memory_order_acquire)
+                                || !st.cmd_queue.empty();
+                        });
+                        if (!st.cmd_queue.empty()) {
+                            break;
+                        }
+                    }
+                    if (!st.paused.load(std::memory_order_acquire) && !st.stop.load(std::memory_order_acquire)) {
+                        if (st.audio) {
+                            st.audio->resume();
+                        }
+                        st.sys->unpause();
+                        emit_event("resumed", "{}");
+                    }
+                    continue;
+                }
+
+                st.sys->loop();
+                st.loop_ticks.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            if (st.sys) {
+                st.sys->request_exit();
+                st.sys.reset();
+            }
+            if (st.graphics) {
+                st.graphics->abort();
+            }
+            if (st.graphics_started) {
+                pthread_join(st.graphics_thread, nullptr);
+                st.graphics_started = false;
+            }
+            st.graphics.reset();
+            st.audio.reset();
+            st.web_audio = nullptr;
+            emit_event("shutdown", "{}");
+        }
+
+        std::uint32_t enqueue_command(queued_command cmd) {
+            std::lock_guard<std::mutex> glock(g_lifecycle_mutex);
+            if (!g_session || g_session->stop.load(std::memory_order_acquire)) {
+                return 0;
+            }
+            const std::uint32_t id = g_next_cmd_id.fetch_add(1, std::memory_order_relaxed);
+            cmd.id = id;
+            {
+                std::lock_guard<std::mutex> lock(g_session->cmd_mutex);
+                g_session->cmd_queue.push_back(std::move(cmd));
+            }
+            g_session->cmd_cv.notify_one();
+            break_core_idling(*g_session);
+            return id;
+        }
+    }
+
+    std::string json_escape(const std::string &s) {
+        std::string out;
+        out.reserve(s.size() + 2);
+        out.push_back('"');
+        for (const unsigned char c : s) {
+            switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+            }
+        }
+        out.push_back('"');
+        return out;
+    }
+
+    void emit_event(const char *type, const std::string &payload_json) {
+        MAIN_THREAD_EM_ASM({
+            if (typeof Module['onCoreEvent'] === 'function') {
+                const t = UTF8ToString($0);
+                const raw = UTF8ToString($1);
+                let payload = {};
+                try { payload = JSON.parse(raw); } catch (_) { payload = { raw }; }
+                Module['onCoreEvent']({ type: t, payload, at: performance.now() });
+            }
+        }, type, payload_json.c_str());
+    }
+
+    void emit_command_result(std::uint32_t id, bool ok, const std::string &payload_json) {
+        MAIN_THREAD_EM_ASM({
+            if (typeof Module['onCommandResult'] === 'function') {
+                const raw = UTF8ToString($2);
+                let payload = {};
+                try { payload = JSON.parse(raw); } catch (_) { payload = { raw }; }
+                Module['onCommandResult']($0 >>> 0, !!$1, payload);
+            }
+        }, id, ok ? 1 : 0, payload_json.c_str());
+    }
+
+    void emit_log(const char *level, const std::string &message) {
+        emit_event("log", "{\"level\":" + json_escape(level) + ",\"message\":" + json_escape(message) + "}");
+    }
+}
+
+extern "C" {
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_init() {
+        std::lock_guard<std::mutex> lock(eka2l1::web::g_lifecycle_mutex);
+        if (eka2l1::web::g_session) {
+            return 1;
+        }
+        try {
+            eka2l1::log::setup_log(nullptr);
+            eka2l1::log::toggle_console();
+            if (eka2l1::log::filterings) {
+                eka2l1::log::filterings->parse_filter_string("*:warn");
+            }
+            eka2l1::set_runtime_resource_root(eka2l1::host_path("/"));
+            eka2l1::common::create_directories(eka2l1::host_path("/data/roms"));
+            eka2l1::common::create_directories(eka2l1::host_path("/data/drives/z"));
+            eka2l1::common::create_directories(eka2l1::host_path("/data/drives/c"));
+            eka2l1::common::create_directories(eka2l1::host_path("/data/drives/d"));
+            eka2l1::common::create_directories(eka2l1::host_path("/data/drives/e"));
+            eka2l1::common::create_directories(eka2l1::host_path("/cache"));
+            eka2l1::common::create_directories(eka2l1::host_path("/inbox"));
+
+            auto st = std::make_unique<eka2l1::web::session>();
+            st->conf.storage = eka2l1::host_path("/data");
+            st->conf.cpu_backend = eka2l1::config::default_cpu_backend;
+            st->conf.language = 1;
+            st->settings = std::make_unique<eka2l1::config::app_settings>(&st->conf);
+
+            st->audio = eka2l1::drivers::make_audio_driver(eka2l1::drivers::audio_driver_backend::cubeb);
+            st->web_audio = dynamic_cast<eka2l1::drivers::web_audio_driver *>(st->audio.get());
+
+            eka2l1::web::spawn_graphics_worker(*st);
+
+            auto *raw = st.get();
+            st->os_thread = std::thread([raw]() {
+                eka2l1::web::os_worker_loop(*raw);
+            });
+            st->os_thread.detach();
+
+            eka2l1::web::g_session = std::move(st);
+            return 1;
+        } catch (const std::exception &ex) {
+            eka2l1::web::emit_event("error", "{\"message\":" + eka2l1::web::json_escape(ex.what()) + "}");
+            return 0;
+        }
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_shutdown() {
+        std::lock_guard<std::mutex> lock(eka2l1::web::g_lifecycle_mutex);
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            return;
+        }
+        // Signal worker threads asynchronously; never pthread_join on the browser main thread.
+        st->stop.store(true, std::memory_order_release);
+        st->graphics_init_cv.notify_all();
+        st->cmd_cv.notify_all();
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_install_rom(const char *rom_path, const char *rpkg_path) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::install_rom;
+        cmd.arg1 = rom_path ? rom_path : "";
+        cmd.arg2 = rpkg_path ? rpkg_path : "";
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_install_archive(const char *archive_path) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::install_archive;
+        cmd.arg1 = archive_path ? archive_path : "";
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_list_devices() {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::list_devices;
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_boot_device(std::uint32_t index, const char *cpu_backend) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::boot_device;
+        cmd.num1 = index;
+        cmd.arg1 = cpu_backend ? cpu_backend : "ekalynx";
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_install_package(const char *sis_path, std::uint32_t drive_e_flag) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::install_package;
+        cmd.arg1 = sis_path ? sis_path : "";
+        cmd.num1 = drive_e_flag;
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_install_ngage_card(const char *card_path) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::install_ngage_card;
+        cmd.arg1 = card_path ? card_path : "";
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_list_apps() {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::list_apps;
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_launch_app(std::uint32_t uid) {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::launch_app;
+        cmd.num1 = uid;
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_stop_app() {
+        eka2l1::web::queued_command cmd;
+        cmd.kind = eka2l1::web::command_kind::stop_app;
+        return eka2l1::web::enqueue_command(std::move(cmd));
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_key(int code, int pressed) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st || st->stop.load(std::memory_order_acquire) || code < 0 || code > 512) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(st->input_mutex);
+            if (st->input_queue.size() < 256) {
+                st->input_queue.push_back({ false, code, pressed ? 1 : 0, 0, 0 });
+            }
+        }
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_touch(int pointer_id, int x, int y, int action) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st || st->stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(st->input_mutex);
+            if (st->input_queue.size() < 256) {
+                st->input_queue.push_back({ true, pointer_id, action, x, y });
+            }
+        }
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_paused(int paused) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            return;
+        }
+        st->paused.store(paused != 0, std::memory_order_release);
+        st->cmd_cv.notify_one();
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_rotation(int degrees) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            return;
+        }
+        const int norm = ((degrees % 360) + 360) % 360;
+        st->user_rotation.store(norm, std::memory_order_relaxed);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_log_filter(const char *filter) {
+        if (eka2l1::log::filterings && filter) {
+            eka2l1::log::filterings->parse_filter_string(filter);
+        }
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_audio_read(float *out_stereo, int max_frames) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st || !st->web_audio || !out_stereo || max_frames <= 0) {
+            return 0;
+        }
+        return static_cast<int>(st->web_audio->read_mixed_frames(out_stereo, static_cast<std::size_t>(max_frames)));
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_master_volume(int vol) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st || !st->audio) {
+            return;
+        }
+        st->audio->master_volume(static_cast<std::uint32_t>(std::clamp(vol, 0, 100)));
+    }
+
+    EMSCRIPTEN_KEEPALIVE const char *eka2l1_web_get_stats_json() {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            eka2l1::web::g_stats_json_cache = "{\"initialized\":false}";
+            return eka2l1::web::g_stats_json_cache.c_str();
+        }
+
+        const double now_ms = emscripten_get_now();
+        std::uint64_t total_frames = 0;
+        double fps = 0.0;
+        double p50_ms = 0.0;
+        double p95_ms = 0.0;
+        double max_ms = 0.0;
+        int sw = 0, sh = 0, srot = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(st->stats.mutex);
+            total_frames = st->stats.total_frames;
+            sw = st->stats.screen_width;
+            sh = st->stats.screen_height;
+            srot = st->stats.screen_rotation;
+
+            // Rolling 1-second FPS from presentation timestamps.
+            std::size_t recent = 0;
+            for (std::size_t i = 0; i < st->stats.ts_count; ++i) {
+                if (now_ms - st->stats.timestamps_ms[i] <= 1000.0) {
+                    ++recent;
+                }
+            }
+            fps = static_cast<double>(recent);
+
+            if (st->stats.interval_count > 0) {
+                std::vector<double> sorted(
+                    st->stats.intervals_ms.begin(),
+                    st->stats.intervals_ms.begin() + st->stats.interval_count);
+                std::sort(sorted.begin(), sorted.end());
+                p50_ms = sorted[sorted.size() / 2];
+                p95_ms = sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)];
+                max_ms = sorted.back();
+            }
+        }
+
+        std::string gl_renderer, gl_version, cpu_backend, fw_code, model;
+        bool is_touch = false;
+        {
+            std::lock_guard<std::mutex> ilock(st->info_mutex);
+            gl_renderer = st->gl_renderer;
+            gl_version = st->gl_version;
+            cpu_backend = st->active_cpu_backend;
+            fw_code = st->active_firmware_code;
+            model = st->active_device_model;
+            is_touch = st->device_is_touch;
+        }
+
+        const auto vmem = eka2l1::common::get_web_memory_usage();
+        const struct mallinfo mi = mallinfo();
+        eka2l1::drivers::web_audio_stats astats;
+        if (st->web_audio) {
+            astats = st->web_audio->get_stats();
+        }
+
+        std::ostringstream out;
+        out << "{\"initialized\":true"
+            << ",\"mounted\":" << (st->mounted.load(std::memory_order_relaxed) ? "true" : "false")
+            << ",\"paused\":" << (st->paused.load(std::memory_order_relaxed) ? "true" : "false")
+            << ",\"cpuBackend\":" << eka2l1::web::json_escape(cpu_backend)
+            << ",\"glRenderer\":" << eka2l1::web::json_escape(gl_renderer)
+            << ",\"glVersion\":" << eka2l1::web::json_escape(gl_version)
+            << ",\"firmwareCode\":" << eka2l1::web::json_escape(fw_code)
+            << ",\"deviceModel\":" << eka2l1::web::json_escape(model)
+            << ",\"isTouch\":" << (is_touch ? "true" : "false")
+            << ",\"runningAppUid\":" << st->running_app_uid
+            << ",\"loopTicks\":" << st->loop_ticks.load(std::memory_order_relaxed)
+            << ",\"frames\":" << total_frames
+            << ",\"fps\":" << fps
+            << ",\"frameP50Ms\":" << p50_ms
+            << ",\"frameP95Ms\":" << p95_ms
+            << ",\"frameMaxMs\":" << max_ms
+            << ",\"screenWidth\":" << sw
+            << ",\"screenHeight\":" << sh
+            << ",\"screenRotation\":" << srot
+            << ",\"guestReservedBytes\":" << vmem.reserved_bytes
+            << ",\"guestCommittedBytes\":" << vmem.committed_bytes
+            << ",\"mallocArenaBytes\":" << static_cast<std::size_t>(mi.arena)
+            << ",\"mallocUsedBytes\":" << static_cast<std::size_t>(mi.uordblks)
+            << ",\"audio\":{\"sampleRate\":" << astats.sample_rate
+            << ",\"queuedFrames\":" << astats.queued_frames
+            << ",\"activeStreams\":" << astats.active_streams
+            << ",\"producedFrames\":" << astats.produced_frames
+            << ",\"consumedFrames\":" << astats.consumed_frames
+            << ",\"overrunFrames\":" << astats.overrun_frames << "}"
+            << "}";
+
+        eka2l1::web::g_stats_json_cache = out.str();
+        return eka2l1::web::g_stats_json_cache.c_str();
+    }
+}

@@ -28,7 +28,7 @@
 #endif
 
 namespace eka2l1::drivers {
-#if EKA2L1_PLATFORM(IOS) && !EKA2L1_HAS_FFMPEG
+#if (EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)) && !EKA2L1_HAS_FFMPEG
     struct dsp_output_stream_pcm final : public dsp_output_stream_shared {
         explicit dsp_output_stream_pcm(drivers::audio_driver *aud)
             : dsp_output_stream_shared(aud) {
@@ -140,7 +140,7 @@ namespace eka2l1::drivers {
         case dsp_stream_backend_ffmpeg:
 #if EKA2L1_HAS_FFMPEG
             return std::make_unique<dsp_output_stream_ffmpeg>(aud);
-#elif EKA2L1_PLATFORM(IOS)
+#elif EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
             return std::make_unique<dsp_output_stream_pcm>(aud);
 #else
             break;

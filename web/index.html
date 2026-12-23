@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>EKA2L1 Web Stage 0 — Test Harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --panel: #171a23;
+      --border: #2b3142;
+      --text: #e6ebf5;
+      --muted: #98a2b8;
+      --accent: #4c8dff;
+      --ok: #38c172;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--panel);
+    }
+    header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #10131b;
+    }
+    .badge.ok { border-color: var(--ok); color: var(--ok); }
+    .badge.err { border-color: var(--err); color: var(--err); }
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 460px) 1fr;
+      gap: 16px;
+      padding: 16px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 {
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin: 0;
+    }
+    .stage-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .canvas-frame {
+      width: 100%;
+      min-height: 320px;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 8px;
+    }
+    #canvas {
+      display: block;
+      background: #000;
+      image-rendering: pixelated;
+      max-width: 100%;
+      max-height: 520px;
+      touch-action: none;
+    }
+    .keypad {
+      width: 100%;
+      display: grid;
+      gap: 8px;
+      user-select: none;
+    }
+    .keypad-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .dpad-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    button, select, input[type="file"] {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: #10131b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+    }
+    button {
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover { background: #1e2433; border-color: #46506b; }
+    button:active, button.pressed { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+    button.primary:hover { filter: brightness(1.08); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .kv {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+      gap: 8px;
+      font-size: 12px;
+    }
+    .kv-item {
+      background: #10131b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+    }
+    .kv-item .k { color: var(--muted); font-size: 11px; }
+    .kv-item .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 2px; word-break: break-all; }
+    .app-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .app-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 9px;
+      background: #10131b;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+    .app-meta { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; }
+    #logBox {
+      background: #0a0c10;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      height: 200px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .hint { font-size: 11px; color: var(--muted); }
+    label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>EKA2L1 Web Stage 0 Harness (Upstream ekalynx + WebGL2)</h1>
+    <div class="row">
+      <span id="isolationBadge" class="badge">COI: checking...</span>
+      <span id="coreBadge" class="badge">Core: loading...</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card stage-wrap">
+      <div class="row" style="width:100%; justify-content:space-between;">
+        <h2>Screen &amp; Keypad</h2>
+        <div class="row">
+          <button id="btnPause" disabled>Pause</button>
+          <button id="btnRotate" disabled>Rotate 90°</button>
+          <button id="btnAudio">Enable Audio</button>
+          <button id="btnStop" disabled>Stop App</button>
+        </div>
+      </div>
+
+      <div class="canvas-frame">
+        <canvas id="canvas" width="240" height="320"></canvas>
+      </div>
+
+      <div class="keypad" id="keypad">
+        <div class="keypad-row">
+          <button data-code="164">LSK (Q/F1)</button>
+          <button data-code="180">Menu (M)</button>
+          <button data-code="165">RSK (E/F2)</button>
+        </div>
+        <div class="dpad-grid">
+          <button data-code="196">Call</button>
+          <button data-code="16">▲ Up</button>
+          <button data-code="1">C (Bksp)</button>
+          <button data-code="14">◀ Left</button>
+          <button data-code="167">OK (Enter)</button>
+          <button data-code="15">▶ Right</button>
+          <button data-code="197">End</button>
+          <button data-code="17">▼ Down</button>
+          <button data-code="4">Esc</button>
+        </div>
+        <div class="keypad-row">
+          <button data-code="49">1</button>
+          <button data-code="50">2 abc</button>
+          <button data-code="51">3 def</button>
+          <button data-code="52">4 ghi</button>
+          <button data-code="53">5 jkl</button>
+          <button data-code="54">6 mno</button>
+          <button data-code="55">7 pqrs</button>
+          <button data-code="56">8 tuv</button>
+          <button data-code="57">9 wxyz</button>
+          <button data-code="133">* +</button>
+          <button data-code="48">0 ␣</button>
+          <button data-code="127"># ⇧</button>
+        </div>
+      </div>
+      <div class="hint">
+        Keyboard: Arrows/WASD = D-pad · Enter/Space = OK · Q/F1 = LSK · E/F2 = RSK · Backspace = C · 0-9 = Numpad · Touch/Mouse click on canvas supported for S60v5/S^3.
+      </div>
+    </section>
+
+    <section style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card">
+        <h2>1. Firmware &amp; Device Boot</h2>
+        <div class="grid-2">
+          <label>
+            Firmware Archive (.zip / .7z / ROM+RPKG / VPL+FPSX)
+            <input id="fileArchive" type="file" accept=".zip,.7z,.rar" />
+          </label>
+          <div class="row" style="align-items:flex-end;">
+            <button id="btnInstallArchive" class="primary" disabled>Install Archive</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <label>
+            Raw ROM (.rom)
+            <input id="fileRom" type="file" accept=".rom,.bin" />
+          </label>
+          <label>
+            Optional RPKG (.rpkg)
+            <input id="fileRpkg" type="file" accept=".rpkg" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="btnInstallRom" disabled>Install ROM (+RPKG)</button>
+          <select id="deviceSelect" style="min-width:190px;"></select>
+          <select id="cpuSelect">
+            <option value="ekalynx" selected>CPU: ekalynx (default)</option>
+            <option value="dyncom">CPU: dyncom (fallback)</option>
+          </select>
+          <button id="btnBoot" class="primary" disabled>Boot Device</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Install &amp; Launch Games</h2>
+        <div class="grid-2">
+          <label>
+            SIS / SISX Packages (multiple allowed)
+            <input id="fileSis" type="file" accept=".sis,.sisx" multiple />
+          </label>
+          <div class="row" style="align-items:flex-end;">
+            <select id="sisDrive">
+              <option value="1" selected>Drive E: (MMC)</option>
+              <option value="0">Drive C: (Internal)</option>
+            </select>
+            <button id="btnInstallSis" class="primary" disabled>Install SIS</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <label>
+            N-Gage 1.0 Game Card (.zip / .7z)
+            <input id="fileNgage" type="file" accept=".zip,.7z" />
+          </label>
+          <div class="row" style="align-items:flex-end;">
+            <button id="btnInstallNgage" disabled>Install N-Gage Card</button>
+            <button id="btnRefreshApps" disabled>Refresh Apps</button>
+            <label style="flex-direction:row; align-items:center; gap:5px; cursor:pointer;">
+              <input id="chkShowRomApps" type="checkbox" /> Show Z: system apps
+            </label>
+          </div>
+        </div>
+        <div id="appList" class="app-list">
+          <div class="hint">Boot a device and install a SIS/SISX or N-Gage card to list applications.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Live Telemetry &amp; Diagnostics</h2>
+        <div class="kv" id="statsGrid">
+          <div class="kv-item"><div class="k">CPU Backend</div><div class="v" id="stCpu">-</div></div>
+          <div class="kv-item"><div class="k">WebGL2 Renderer</div><div class="v" id="stGpu">-</div></div>
+          <div class="kv-item"><div class="k">Device / Screen</div><div class="v" id="stScreen">-</div></div>
+          <div class="kv-item"><div class="k">Guest FPS / Frames</div><div class="v" id="stFps">-</div></div>
+          <div class="kv-item"><div class="k">Frame p50 / p95 / max</div><div class="v" id="stFrameMs">-</div></div>
+          <div class="kv-item"><div class="k">Memory (Guest / Heap)</div><div class="v" id="stMem">-</div></div>
+          <div class="kv-item"><div class="k">Audio (Out / Worklet UR)</div><div class="v" id="stAudio">-</div></div>
+          <div class="kv-item"><div class="k">OS Loop Ticks</div><div class="v" id="stTicks">-</div></div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <div class="row">
+            <select id="logFilter">
+              <option value="*:warn" selected>Log: *:warn</option>
+              <option value="*:info">Log: *:info</option>
+              <option value="*:error">Log: *:error</option>
+              <option value="*:debug">Log: *:debug (verbose)</option>
+            </select>
+            <button id="btnClearLog">Clear Log</button>
+          </div>
+          <span class="hint" id="statusLine">Idle</span>
+        </div>
+        <div id="logBox"></div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

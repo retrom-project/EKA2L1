@@ -1,4 +1,8 @@
-if (WIN32)
+if (EKA2L1_WEB)
+    set(CUSTOM_COMMON_SOURCE
+            src/watcher_null.h
+            src/watcher_null.cpp)
+elseif (WIN32)
     set(CUSTOM_COMMON_SOURCE
             src/watcher_win32.h
             src/watcher_win32.cpp)
@@ -137,14 +141,24 @@ target_include_directories(common PUBLIC
         "${COMMON_GENERATED_INCLUDE_DIR}"
         include)
 target_link_libraries(common PUBLIC fmt spdlog zlibstatic)
-target_link_libraries(common PRIVATE archive_static pugixml miniupnpc::miniupnpc re2::re2)
+target_link_libraries(common PRIVATE archive_static pugixml re2::re2)
 
 if (WIN32)
     # libarchive names its temporary files with BCryptGenRandom whatever ENABLE_CNG says, but only links
     # bcrypt when that option is on. It cannot be added to its own target from here (CMP0079).
     target_link_libraries(common PRIVATE bcrypt)
 endif()
-target_link_libraries(common PRIVATE miniupnpc::miniupnpc)
+if (NOT EKA2L1_WEB)
+    target_link_libraries(common PRIVATE miniupnpc::miniupnpc)
+else()
+    get_target_property(COMMON_SOURCES common SOURCES)
+    list(REMOVE_ITEM COMMON_SOURCES src/virtualmem.cpp src/upnp.cpp)
+    set_property(TARGET common PROPERTY SOURCES ${COMMON_SOURCES})
+    target_sources(common PRIVATE
+        include/common/virtualmem_web.h
+        src/virtualmem_web.cpp
+        src/applauncher_web.cpp)
+endif()
 
 if (UNIX OR APPLE)
     set_property(TARGET common PROPERTY POSITION_INDEPENDENT_CODE ON)

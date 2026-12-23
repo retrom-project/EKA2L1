@@ -24,6 +24,8 @@
 #include "backend/context_wgl.h"
 #elif EKA2L1_PLATFORM(IOS)
 #include "backend/context_eagl.h"
+#elif EKA2L1_PLATFORM(WEB)
+#include "backend/context_web.h"
 #elif EKA2L1_PLATFORM(MACOS)
 #include "backend/context_agl.h"
 #elif EKA2L1_PLATFORM(ANDROID)
@@ -42,6 +44,8 @@ namespace eka2l1::drivers::graphics {
         return std::make_unique<gl_context_wgl>(system_info, stereo, core);
 #elif EKA2L1_PLATFORM(IOS)
         return std::make_unique<gl_context_eagl>(system_info, stereo, core);
+#elif EKA2L1_PLATFORM(WEB)
+        return std::make_unique<gl_context_web>(system_info, stereo, core);
 #elif EKA2L1_PLATFORM(MACOS)
         return std::make_unique<gl_context_agl>(system_info, stereo, core);
 #elif EKA2L1_PLATFORM(ANDROID)

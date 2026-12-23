@@ -23,6 +23,8 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
 #else
 #include <glad/glad.h>
 #endif

@@ -30,7 +30,7 @@
 #include <drivers/graphics/shader.h>
 #include <drivers/graphics/texture_upload.h>
 
-#if !EKA2L1_PLATFORM(IOS)
+#if !EKA2L1_PLATFORM(IOS) && !EKA2L1_PLATFORM(WEB)
 #include <glad/glad.h>
 #endif
 
@@ -43,7 +43,7 @@ namespace eka2l1::drivers {
 
         switch (bpp) {
         case 8:
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
             // The iOS GLES simulator samples single-channel R8 / GL_RED
             // textures as 0 (black) even though the byte data uploads without
             // any GL error (and renders fine on desktop GL). This breaks every
@@ -51,7 +51,8 @@ namespace eka2l1::drivers {
             // heavily — the masked text ended up as solid black blocks. Promote
             // 8bpp bitmaps to RGBA8 instead; the source bytes are expanded to
             // (v,v,v,v) at upload time (see update_bitmap), so the mask shader's
-            // maskValue.r still reads the coverage.
+            // maskValue.r still reads the coverage. On WebGL2 this also avoids
+            // GL_TEXTURE_SWIZZLE_* which WebGL2 omits.
             format = texture_format::rgba;
             internal_format = texture_format::rgba;
 #else
@@ -64,14 +65,19 @@ namespace eka2l1::drivers {
             break;
 
         case 12:
+#if EKA2L1_PLATFORM(WEB)
+            format = texture_format::rgba;
+            internal_format = texture_format::rgba;
+#else
             format = texture_format::rgba;
             internal_format = texture_format::rgba4;
             data_type = texture_data_type::ushort_4_4_4_4;
+#endif
 
             break;
 
         case 16:
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
             // Same iOS GLES story as the 8bpp case: a GL_RGB / RGB565 texture
             // that AVKON renders glyph runs into (window-server backing bitmaps)
             // comes back black on the simulator. Promote to RGBA8 and unpack the
@@ -89,7 +95,7 @@ namespace eka2l1::drivers {
             break;
 
         case 24:
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
             format = texture_format::rgba;
             internal_format = texture_format::rgba;
 #else
@@ -104,7 +110,7 @@ namespace eka2l1::drivers {
             break;
 
         case 32:
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
             format = texture_format::rgba;
             internal_format = texture_format::rgba;
 #else
@@ -134,10 +140,12 @@ namespace eka2l1::drivers {
         texture->set_filter_minmag(false, drivers::filter_option::linear);
         texture->set_filter_minmag(true, drivers::filter_option::linear);
 
+#if !EKA2L1_PLATFORM(WEB)
         if (bpp == 12) {
             texture->set_channel_swizzle({ channel_swizzle::green, channel_swizzle::blue,
                 channel_swizzle::alpha, channel_swizzle::one });
         }
+#endif
 
         return texture;
     }
@@ -299,18 +307,23 @@ namespace eka2l1::drivers {
 
         translate_bpp_to_format(bmp->bpp, internal_format, data_format, data_type, is_stricted());
 
-#if EKA2L1_PLATFORM(IOS)
-        // Counterpart to the 8/16/24/32bpp -> RGBA8 promotion in
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
+        // Counterpart to the 8/(12 on Web)/16/24/32bpp -> RGBA8 promotion in
         // translate_bpp_to_format. The iOS GLES simulator renders these
         // sub-32bpp window-server bitmaps as solid black (R8 samples 0,
         // GL_RGB/565 textures that AVKON draws glyph runs into come back
-        // empty), and GLES has no GL_BGR upload path for 24/32bpp Symbian
+        // empty), and GLES/WebGL2 have no GL_BGR upload path for 24/32bpp Symbian
         // BGR/BGRA memory. Unpack the source straight to RGBA8 here to match
         // the RGBA8 texture the create path now allocates. Packed tightly, so
         // the texture row length is just dim.x.
         std::vector<std::uint8_t> expanded_rgba;
-        const std::size_t bytes_pp = static_cast<std::size_t>(bmp->bpp) / 8;
-        const bool can_expand = data && (bmp->bpp == 8 || bmp->bpp == 16 || bmp->bpp == 24 || bmp->bpp == 32)
+        const std::size_t bytes_pp = (bmp->bpp == 12) ? 2 : (static_cast<std::size_t>(bmp->bpp) / 8);
+#if EKA2L1_PLATFORM(WEB)
+        const bool expand_bpp = (bmp->bpp == 8 || bmp->bpp == 12 || bmp->bpp == 16 || bmp->bpp == 24 || bmp->bpp == 32);
+#else
+        const bool expand_bpp = (bmp->bpp == 8 || bmp->bpp == 16 || bmp->bpp == 24 || bmp->bpp == 32);
+#endif
+        const bool can_expand = data && expand_bpp
             && (dim.x > 0) && (dim.y > 0)
             && (static_cast<std::size_t>(dim.x) <= (std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim.y) / 4));
         if (can_expand) {
@@ -341,6 +354,14 @@ namespace eka2l1::drivers {
                     if (bmp->bpp == 8) {
                         // Gray / alpha mask: replicate so maskValue.r is coverage.
                         d[0] = d[1] = d[2] = d[3] = s[0];
+                    } else if (bmp->bpp == 12) {
+                        // Symbian color4k is little-endian 0x0RGB.
+                        const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
+                        const std::uint8_t r4 = (p >> 8) & 0xF, g4 = (p >> 4) & 0xF, b4 = p & 0xF;
+                        d[0] = static_cast<std::uint8_t>((r4 << 4) | r4);
+                        d[1] = static_cast<std::uint8_t>((g4 << 4) | g4);
+                        d[2] = static_cast<std::uint8_t>((b4 << 4) | b4);
+                        d[3] = 255;
                     } else if (bmp->bpp == 16) {
                         // RGB565, R in the high bits.
                         const std::uint16_t p = static_cast<std::uint16_t>(s[0] | (s[1] << 8));
@@ -380,12 +401,14 @@ namespace eka2l1::drivers {
         bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), pixels_per_line,
             data_format, data_type, data, size, 4);
 
+#if !EKA2L1_PLATFORM(WEB)
         if (bmp->bpp == 12) {
             bmp->tex->set_channel_swizzle({ channel_swizzle::green, channel_swizzle::blue,
                 channel_swizzle::alpha, channel_swizzle::one });
         }
+#endif
 
-#if EKA2L1_PLATFORM(IOS)
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
         // On iOS the 8/16/24bpp data above was unpacked to correctly-ordered
         // RGBA8, so no channel swizzle is needed (and the 24bpp B<->R swizzle
         // would actively re-corrupt it).

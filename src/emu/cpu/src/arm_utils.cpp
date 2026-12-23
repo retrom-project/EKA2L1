@@ -24,7 +24,9 @@
 #include <common/platform.h>
 #include <cpu/arm_utils.h>
 
-#if EKA2L1_PLATFORM(IOS) || EKA2L1_ARCH(ARM)
+#if EKA2L1_PLATFORM(WEB)
+#define EKA2L1_DEFAULT_ARM_EMULATOR_TYPE arm_emulator_type::ekalynx
+#elif EKA2L1_PLATFORM(IOS) || EKA2L1_ARCH(ARM)
 #define EKA2L1_DEFAULT_ARM_EMULATOR_TYPE arm_emulator_type::dyncom
 #else
 #define EKA2L1_DEFAULT_ARM_EMULATOR_TYPE arm_emulator_type::dynarmic

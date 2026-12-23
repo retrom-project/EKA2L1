@@ -31,6 +31,10 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
+#include <emscripten/proxying.h>
+#include <pthread.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -92,6 +96,12 @@ namespace eka2l1::drivers {
         GLint proj_loc;
         GLint model_loc;
         GLint flip_loc;
+#if EKA2L1_PLATFORM(WEB)
+        GLint tex_swizzle_loc{ -1 };
+        GLint upscaled_tex_swizzle_loc{ -1 };
+        GLint mask_tex_swizzle_loc{ -1 };
+        GLint mask_mask_swizzle_loc{ -1 };
+#endif
 
         GLint color_upscaled_loc;
         GLint proj_upscaled_loc;
@@ -157,6 +167,23 @@ namespace eka2l1::drivers {
 
         float anisotrophy_max_;
         float point_size_range_[2] = { 1.0f, 1.0f };
+#if EKA2L1_PLATFORM(WEB)
+        em_proxying_queue *web_proxy_queue_{ nullptr };
+        pthread_t web_worker_thread_{};
+        std::atomic_bool web_worker_ready_{ false };
+        std::atomic_bool web_pump_pending_{ false };
+        std::atomic_bool web_timeout_pending_{ false };
+        std::atomic_bool web_gl_released_{ false };
+        std::string web_gl_renderer_;
+        std::string web_gl_version_;
+
+        void release_gl_resources();
+        void web_schedule_pump();
+        void web_pump_commands();
+        void web_finish_worker();
+        static void web_proxy_callback(void *arg);
+        static void web_timeout_callback(void *arg);
+#endif
 
         void do_init();
         void prepare_draw_lines_shared();
@@ -230,8 +257,20 @@ namespace eka2l1::drivers {
         }
 
         bool convert_bgra_uploads() const {
+#if EKA2L1_PLATFORM(WEB)
+            return true;
+#else
             return is_gles && force_bgra_conversion_;
+#endif
         }
+#if EKA2L1_PLATFORM(WEB)
+        const std::string &web_gl_renderer() const {
+            return web_gl_renderer_;
+        }
+        const std::string &web_gl_version() const {
+            return web_gl_version_;
+        }
+#endif
 
         std::uint32_t max_texture_size() const override {
             return max_texture_size_;
