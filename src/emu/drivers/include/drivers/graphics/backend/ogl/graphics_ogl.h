@@ -174,6 +174,7 @@ namespace eka2l1::drivers {
         std::atomic_bool web_pump_pending_{ false };
         std::atomic_bool web_timeout_pending_{ false };
         std::atomic_bool web_gl_released_{ false };
+        std::atomic<std::uint64_t> web_gfx_busy_us_{ 0 };
         std::string web_gl_renderer_;
         std::string web_gl_version_;
 
@@ -269,6 +270,9 @@ namespace eka2l1::drivers {
         }
         const std::string &web_gl_version() const {
             return web_gl_version_;
+        }
+        std::uint64_t web_gfx_busy_us() const {
+            return web_gfx_busy_us_.load(std::memory_order_relaxed);
         }
 #endif
 

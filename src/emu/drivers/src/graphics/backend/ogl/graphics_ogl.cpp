@@ -2254,11 +2254,16 @@ namespace eka2l1::drivers {
                     break;
                 }
 
+                const double t0_ms = emscripten_get_now();
                 for (std::size_t i = 0; i < list->size_; i++) {
                     if (list->base_[i].opcode_ == graphics_driver_display) {
                         presented = true;
                     }
                     dispatch(list->base_[i]);
+                }
+                const double dt_ms = emscripten_get_now() - t0_ms;
+                if (dt_ms > 0.0) {
+                    web_gfx_busy_us_.fetch_add(static_cast<std::uint64_t>(dt_ms * 1000.0), std::memory_order_relaxed);
                 }
 
                 delete[] list->base_;

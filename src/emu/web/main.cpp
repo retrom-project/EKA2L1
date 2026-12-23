@@ -10,9 +10,12 @@
 #include <common/thread.h>
 #include <common/virtualmem_web.h>
 #include <cpu/arm_factory.h>
+#include <cpu/arm_interface.h>
 #include <drivers/itc.h>
 #include <kernel/kernel.h>
 #include <kernel/process.h>
+#include <kernel/thread.h>
+#include <kernel/timing.h>
 #include <package/manager.h>
 #include <services/applist/applist.h>
 #include <services/window/screen.h>
@@ -174,8 +177,14 @@ namespace eka2l1::web {
                 return;
             }
             std::lock_guard<std::mutex> lock(st.present_mutex);
+            const double t_submit0 = emscripten_get_now();
             const int slot = st.present_slot;
+            const double t_wait0 = emscripten_get_now();
             st.graphics->wait_for(&st.present_status[slot]);
+            const double t_wait1 = emscripten_get_now();
+            if (t_wait1 > t_wait0) {
+                st.present_wait_us.fetch_add(static_cast<std::uint64_t>((t_wait1 - t_wait0) * 1000.0), std::memory_order_relaxed);
+            }
             if (st.stop.load(std::memory_order_acquire)) {
                 return;
             }
@@ -251,6 +260,10 @@ namespace eka2l1::web {
             st.graphics->submit_command_list(commands);
             st.present_slot ^= 1;
 
+            const double t_submit1 = emscripten_get_now();
+            if (t_submit1 > t_submit0) {
+                st.present_submit_us.fetch_add(static_cast<std::uint64_t>((t_submit1 - t_submit0) * 1000.0), std::memory_order_relaxed);
+            }
             record_frame_presented(st, output_size.x, output_size.y, rotation, scr->ui_rotation);
         }
 
@@ -861,7 +874,30 @@ namespace eka2l1::web {
                 }
 
                 st.sys->loop();
-                st.loop_ticks.fetch_add(1, std::memory_order_relaxed);
+                const std::uint64_t ticks = st.loop_ticks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (auto *cpu = st.sys->get_cpu()) {
+                    st.guest_instructions.fetch_add(
+                        static_cast<std::uint64_t>(std::max<std::int64_t>(0, cpu->get_num_instruction_executed())),
+                        std::memory_order_relaxed);
+                }
+                if ((ticks & 0x3Fu) == 0) {
+                    if (auto *kern = st.sys->get_kernel_system()) {
+                        std::uint64_t sum_us = 0;
+                        const auto *crr = kern->crr_thread();
+                        const std::uint64_t now_us = st.sys->get_ntimer() ? st.sys->get_ntimer()->microseconds() : 0;
+                        kern->lock();
+                        for (const auto &obj : kern->get_thread_list()) {
+                            auto *thr = reinterpret_cast<kernel::thread *>(obj.get());
+                            if (!thr) continue;
+                            sum_us += thr->get_real_active_time();
+                            if (thr == crr && now_us >= thr->get_real_time_active_begin()) {
+                                sum_us += (now_us - thr->get_real_time_active_begin());
+                            }
+                        }
+                        kern->unlock();
+                        st.guest_active_us.store(sum_us, std::memory_order_relaxed);
+                    }
+                }
             }
 
             if (st.sys) {
@@ -1207,6 +1243,10 @@ extern "C" {
         if (st->web_audio) {
             astats = st->web_audio->get_stats();
         }
+        std::uint64_t gfx_busy_us = 0;
+        if (auto *ogl = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(st->graphics.get())) {
+            gfx_busy_us = ogl->web_gfx_busy_us();
+        }
 
         std::ostringstream out;
         out << "{\"initialized\":true"
@@ -1238,6 +1278,12 @@ extern "C" {
             << ",\"producedFrames\":" << astats.produced_frames
             << ",\"consumedFrames\":" << astats.consumed_frames
             << ",\"overrunFrames\":" << astats.overrun_frames << "}"
+            << ",\"perf\":{\"nowMs\":" << static_cast<std::int64_t>(std::llround(now_ms))
+            << ",\"guestInstructions\":" << st->guest_instructions.load(std::memory_order_relaxed)
+            << ",\"guestActiveUs\":" << st->guest_active_us.load(std::memory_order_relaxed)
+            << ",\"presentWaitUs\":" << st->present_wait_us.load(std::memory_order_relaxed)
+            << ",\"presentSubmitUs\":" << st->present_submit_us.load(std::memory_order_relaxed)
+            << ",\"gfxBusyUs\":" << gfx_busy_us << "}"
             << "}";
 
         eka2l1::web::g_stats_json_cache = out.str();
