@@ -13,6 +13,7 @@ namespace eka2l1::arm::ekalynx {
     struct word_loop {
         static constexpr unsigned capacity = 16;
         std::array<arm_op, capacity> body;
+        arm_op first_prescaled {};
         unsigned length, counter, limit, modified;
         bool reverse_compare;
     };

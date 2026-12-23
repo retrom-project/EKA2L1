@@ -74,13 +74,125 @@ namespace eka2l1::arm::ekalynx::thumb {
         pop_range,
         call_pair,
         call_arm_pair,
-        hint
+        hint,
+        sxth,
+        sxtb,
+        uxth,
+        uxtb,
+        ldr_post,
+        str_post,
+        cmp_i_branch,
+        sub_i_branch,
+        ldrb_lsl,
+        ldrh_ldr_r,
+        orr_str_post,
+        lut_loop
     };
 
     struct op {
         code kind;
         std::uint8_t dst, lhs, rhs;
     };
+
+    struct lut_loop_desc {
+        op first_op {};
+        std::uint8_t r_src, r_dst, r_cnt, r_a, r_b, r_out, r_lut0, r_lut1;
+        std::uint8_t off_a, sh_a, off_b, sh_b;
+    };
+
+    constexpr bool match_lut_loop(const op* ops, unsigned i, unsigned limit, lut_loop_desc& out) {
+        if (i + 11 > limit)
+            return false;
+        const auto& o7 = ops[i + 7]; // bit_or rOut, rA, rB
+        const auto& o8 = ops[i + 8]; // str_post [rDst]!, rOut
+        const auto& o9 = ops[i + 9]; // sub_i rCnt, rCnt, #1
+        const auto& o10 = ops[i + 10]; // branch_cond CS, -12
+        if (o7.kind != code::bit_or || o8.kind != code::str_post || o9.kind != code::sub_i
+            || o10.kind != code::branch_cond)
+            return false;
+        const std::uint8_t r_out = o7.dst, r_dst = o8.lhs, r_cnt = o9.dst;
+        if (o8.dst != r_out || o9.lhs != r_cnt || o9.rhs != 1)
+            return false;
+        if (o10.dst != 2 || static_cast<std::int8_t>(o10.rhs) != -12)
+            return false;
+        const auto& o5 = ops[i + 5];
+        const auto& o6 = ops[i + 6];
+        const op* load_h = nullptr;
+        const op* load_w = nullptr;
+        if (o5.kind == code::ldrh_r && o6.kind == code::ldr_r) {
+            load_h = &o5;
+            load_w = &o6;
+        } else if (o5.kind == code::ldr_r && o6.kind == code::ldrh_r) {
+            load_w = &o5;
+            load_h = &o6;
+        } else {
+            return false;
+        }
+        const std::uint8_t r_b = load_h->dst; // 16-bit LUT output
+        const std::uint8_t r_a = load_w->dst; // 32-bit LUT output
+        if (r_a == r_b)
+            return false;
+        if (!((o7.lhs == r_b && o7.rhs == r_a) || (o7.lhs == r_a && o7.rhs == r_b)))
+            return false;
+        if (r_out != r_a && r_out != r_b)
+            return false;
+        if (load_h->lhs != r_b && load_h->rhs != r_b)
+            return false;
+        const std::uint8_t r_lut0 = (load_h->lhs == r_b) ? load_h->rhs : load_h->lhs;
+        if (load_w->lhs != r_a && load_w->rhs != r_a)
+            return false;
+        const std::uint8_t r_lut1 = (load_w->lhs == r_a) ? load_w->rhs : load_w->lhs;
+
+        // Scan o0..o4 in any scheduled order: two ldrb (before add_i r_src, #2) and two lsl (after their ldrb).
+        bool got_ldrb_a = false, got_ldrb_b = false, got_lsl_a = false, got_lsl_b = false, got_add = false;
+        std::uint8_t r_src = 0xff, off_a = 0, off_b = 0, sh_a = 0, sh_b = 0;
+        for (unsigned k = 0; k < 5; ++k) {
+            const auto& o = ops[i + k];
+            if (o.kind == code::ldrb) {
+                if (got_add || o.rhs > 1)
+                    return false;
+                if (r_src == 0xff)
+                    r_src = o.lhs;
+                else if (o.lhs != r_src)
+                    return false;
+                if (o.dst == r_a && !got_ldrb_a) {
+                    got_ldrb_a = true;
+                    off_a = o.rhs;
+                } else if (o.dst == r_b && !got_ldrb_b) {
+                    got_ldrb_b = true;
+                    off_b = o.rhs;
+                } else {
+                    return false;
+                }
+            } else if (o.kind == code::lsl) {
+                if (o.rhs == 0 || o.rhs > 3 || o.dst != o.lhs)
+                    return false;
+                if (o.dst == r_a && got_ldrb_a && !got_lsl_a) {
+                    got_lsl_a = true;
+                    sh_a = o.rhs;
+                } else if (o.dst == r_b && got_ldrb_b && !got_lsl_b) {
+                    got_lsl_b = true;
+                    sh_b = o.rhs;
+                } else {
+                    return false;
+                }
+            } else if (o.kind == code::add_i) {
+                if (got_add || !got_ldrb_a || !got_ldrb_b || o.dst != r_src || o.lhs != r_src || o.rhs != 2)
+                    return false;
+                got_add = true;
+            } else {
+                return false;
+            }
+        }
+        if (!got_ldrb_a || !got_ldrb_b || !got_lsl_a || !got_lsl_b || !got_add)
+            return false;
+        const unsigned rmask = (1u << r_src) | (1u << r_dst) | (1u << r_cnt) | (1u << r_a) | (1u << r_b)
+            | (1u << r_lut0) | (1u << r_lut1);
+        if (std::popcount(rmask) != 7)
+            return false;
+        out = { ops[i], r_src, r_dst, r_cnt, r_a, r_b, r_out, r_lut0, r_lut1, off_a, sh_a, off_b, sh_b };
+        return true;
+    }
 
     constexpr void fuse(op& first, op second) {
         if (first.kind == code::call_hi && (second.kind == code::call_lo || second.kind == code::call_arm)) {
@@ -89,6 +201,16 @@ namespace eka2l1::arm::ekalynx::thumb {
         }
         if ((first.kind == code::cmp || first.kind == code::cmp_high) && second.kind == code::branch_cond)
             first.kind = code::cmp_branch;
+        else if (first.kind == code::cmp_i && second.kind == code::branch_cond)
+            first.kind = code::cmp_i_branch;
+        else if (first.kind == code::sub_i && second.kind == code::branch_cond)
+            first.kind = code::sub_i_branch;
+        else if (first.kind == code::ldrb && second.kind == code::lsl && second.rhs)
+            first.kind = code::ldrb_lsl;
+        else if (first.kind == code::ldrh_r && second.kind == code::ldr_r)
+            first.kind = code::ldrh_ldr_r;
+        else if (first.kind == code::bit_or && second.kind == code::str_post)
+            first.kind = code::orr_str_post;
         else if (first.kind == code::lsl && !first.rhs && second.kind == code::lsl && second.rhs
             && first.dst == second.lhs && first.dst == second.dst)
             first.kind = code::mov_lsl;
@@ -155,6 +277,10 @@ namespace eka2l1::arm::ekalynx::thumb {
             return { code::adr, r, static_cast<std::uint8_t>(h & 0x800 ? 13 : 15), byte };
         if ((h >> 8) == 0xb0)
             return { h & 128 ? code::sp_sub : code::sp_add, 13, 13, static_cast<std::uint8_t>(h & 127) };
+        if ((h >> 8) == 0xb2) {
+            constexpr code ops[] = { code::sxth, code::sxtb, code::uxth, code::uxtb };
+            return { ops[(h >> 6) & 3], d, a, 0 };
+        }
         if ((h & 0xf600) == 0xb400 && (h & 0x1ff)) {
             const bool pop = h & 0x800;
             const unsigned start = byte ? std::countr_zero(static_cast<unsigned>(byte)) : 0;
@@ -166,8 +292,12 @@ namespace eka2l1::arm::ekalynx::thumb {
         }
         if (IsThumbHint(h))
             return { code::hint, 0, 0, 0 };
-        if ((h >> 12) == 12 && byte && !(byte & (1 << r)))
+        if ((h >> 12) == 12 && byte && !(byte & (1 << r))) {
+            if (std::has_single_bit(static_cast<unsigned>(byte)))
+                return { h & 0x800 ? code::ldr_post : code::str_post,
+                    static_cast<std::uint8_t>(std::countr_zero(static_cast<unsigned>(byte))), r, 0 };
             return { h & 0x800 ? code::multi_load : code::multi_store, 0, r, byte };
+        }
         if ((h >> 11) == 30)
             return { code::call_hi, 0, r, byte };
         if ((h >> 11) == 31)

@@ -143,6 +143,13 @@ endif()
 target_include_directories(cpu PUBLIC include)
 target_include_directories(cpu PRIVATE ${capstone_INCLUDE_DIRS})
 
+if (EKA2L1_WEB)
+    # ekalynx never includes spdlog or throws C++ exceptions; disabling EH and
+    # enabling Wasm SIMD128 keeps the hot interpreter loop compact and fast.
+    set_source_files_properties(src/ekalynx/interpreter.cpp PROPERTIES
+        COMPILE_OPTIONS "-fno-exceptions;-msimd128")
+endif()
+
 target_link_libraries(cpu PUBLIC common)
 target_link_libraries(cpu
         PRIVATE

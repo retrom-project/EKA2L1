@@ -81,6 +81,7 @@ set_target_properties(eka2l1-web PROPERTIES
     SUFFIX ".mjs")
 
 target_link_options(eka2l1-web PRIVATE
+    "-msimd128"
     "-sMODULARIZE=1"
     "-sEXPORT_ES6=1"
     "-sENVIRONMENT=web,worker"
