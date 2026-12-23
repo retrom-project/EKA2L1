@@ -386,6 +386,21 @@ namespace eka2l1::arm {
                     const auto pc = state_.get_pc() & (thumb ? ~1u : ~3u);
                     state_.set_pc(pc);
                     if (!(state_.cpsr & 0x200)) {
+                        if (!thumb && !(pc & 3u)) {
+                            const auto page = pc & ~4095u;
+                            const auto& te = tlb_.entries[(pc >> 12) & r12l1::TLB_ENTRY_MASK];
+                            if (te.execute_addr == page && ((pc + 7u) & ~4095u) == te.read_addr) {
+                                const auto* p = te.host_base + (pc & 4095u);
+                                std::uint32_t insn, target;
+                                std::memcpy(&insn, p, 4);
+                                if (insn == 0xe51ff004u) {
+                                    std::memcpy(&target, p + 4, 4);
+                                    ++retired_;
+                                    exchange(target);
+                                    continue;
+                                }
+                            }
+                        }
                         const auto before = retired_;
 #if defined(__EMSCRIPTEN__)
                         const auto limit = before + std::min(budget - before, 16384u);
@@ -483,17 +498,18 @@ namespace eka2l1::arm {
             case write_flags: case bx: case blx: case ldr_pc_table:
                 op.b <<= 2;
                 break;
-            case vfp_load: case vfp_store: case ldm: case stm: case ldr_pc_reg:
+            case vfp_load: case vfp_store: case ldm: case stm: case ldr_pc_reg: case ldr_pc_post:
             case cmp_i: case cmp_i_branch: case cmn_i: case tst_i: case tst_i_branch:
                 op.a <<= 2;
                 break;
             case mov_lsl: case mov_lsr: case movs_lsr: case movs_lsr_branch: case mov_asr: case clz:
                 op.d <<= 2; op.b <<= 2;
                 break;
-            case cmp_r: case cmp_branch:
+            case cmp_r: case cmp_branch: case tst_r:
                 op.a <<= 2; op.b <<= 2;
                 break;
             case add_i: case sub_i: case rsb_i: case rsbs_i: case subs_i: case subs_i_branch:
+            case adc_i: case adcs_i:
             case and_i: case ands_i: case orr_i: case eor_i:
             case ldr: case ldr_pair: case str: case ldrb: case strb:
             case ldr_pre: case str_pre: case ldrb_pre: case strb_pre:
@@ -823,6 +839,23 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(adc_r)
                     reg(op.d) = reg(op.a) + reg(op.b) + ((flags & C) != 0);
                     break;
+                EKALYNX_CASE(adc_i)
+                    reg(op.d) = reg(op.a) + op.value + ((flags & C) != 0);
+                    break;
+                EKALYNX_CASE(adcs_i)
+                EKALYNX_CASE(adcs_lsl)
+                EKALYNX_CASE(sbcs_r) {
+                    const auto lhs = reg(op.a);
+                    const auto rhs = op.code == adcs_i ? op.value
+                        : op.code == sbcs_r ? ~reg(op.b)
+                                            : (reg(op.b) << op.shift);
+                    const auto sum = std::uint64_t(lhs) + rhs + ((flags & C) != 0);
+                    const auto result = static_cast<std::uint32_t>(sum);
+                    reg(op.d) = result;
+                    flags = (flags & 0x0fffffffu) | (result & N) | (result ? 0 : Z) | ((sum >> 32) ? C : 0)
+                        | ((~(lhs ^ rhs) & (lhs ^ result)) >> 31 ? V : 0);
+                    break;
+                }
                 EKALYNX_CASE(sbc_r)
                     reg(op.d) = reg(op.a) - reg(op.b) - ((flags & C) == 0);
                     break;
@@ -860,6 +893,9 @@ namespace eka2l1::arm {
                     break;
                 EKALYNX_CASE(orr_lsr)
                     reg(op.d) = reg(op.a) | (reg(op.b) >> op.shift);
+                    break;
+                EKALYNX_CASE(orr_asr)
+                    reg(op.d) = reg(op.a) | static_cast<std::uint32_t>(static_cast<std::int32_t>(reg(op.b)) >> op.shift);
                     break;
                 EKALYNX_CASE(subs_i)
                 EKALYNX_CASE(subs_i_branch) {
@@ -935,6 +971,14 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(rsb_i)
                     reg(op.d) = op.value - reg(op.a);
                     break;
+                EKALYNX_CASE(rsb_r)
+                    reg(op.d) = (reg(op.b) << op.shift) - reg(op.a);
+                    break;
+                EKALYNX_CASE(tst_r) {
+                    const auto result = reg(op.a) & reg(op.b);
+                    flags = (flags & ~(N | Z)) | (result & N) | (result ? 0 : Z);
+                    break;
+                }
                 EKALYNX_CASE(tst_i)
                 EKALYNX_CASE(tst_i_branch)
                 EKALYNX_CASE(ands_i) {
@@ -971,12 +1015,18 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(blx)
                 EKALYNX_CASE(bx)
                 EKALYNX_CASE(ldr_pc_reg)
+                EKALYNX_CASE(ldr_pc_post)
                 EKALYNX_CASE(ldr_pc_literal)
                 EKALYNX_CASE(ldr_pc_table) {
                     std::uint32_t target = 0;
                     if (op.code == ldr_pc_reg) {
                         if (!transfer.template operator()<false, false>(reg(op.a) + op.value, target))
                             goto done;
+                    } else if (op.code == ldr_pc_post) {
+                        const auto addr = reg(op.a);
+                        if (!transfer.template operator()<false, false>(addr, target))
+                            goto done;
+                        reg(op.a) = addr + op.value;
                     } else if (op.code == ldr_pc_literal) {
                         if (!transfer.template operator()<false, false>(
                                 base + 4 * static_cast<std::uint32_t>(cur - ops) + op.value, target))
