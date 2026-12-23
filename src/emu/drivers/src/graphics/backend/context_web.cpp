@@ -16,7 +16,7 @@ namespace eka2l1::drivers::graphics {
         attrs.stencil = EM_TRUE;
         attrs.antialias = EM_FALSE;
         attrs.premultipliedAlpha = EM_FALSE;
-        attrs.preserveDrawingBuffer = EM_FALSE;
+        attrs.preserveDrawingBuffer = EM_TRUE;
         attrs.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
         attrs.enableExtensionsByDefault = EM_TRUE;
         attrs.explicitSwapControl = EM_FALSE;

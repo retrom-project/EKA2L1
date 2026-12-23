@@ -97,6 +97,9 @@ namespace eka2l1::web {
         std::atomic<int> user_rotation{ 0 };
         std::atomic<bool> rotation_dirty{ false };
         std::atomic<std::uint64_t> loop_ticks{ 0 };
+        std::atomic<std::uint64_t> presented_frames{ 0 };
+        std::atomic<int> presented_width{ 0 };
+        std::atomic<int> presented_height{ 0 };
         std::atomic<std::uint64_t> guest_instructions{ 0 };
         std::atomic<std::uint64_t> guest_active_us{ 0 };
         std::atomic<std::uint64_t> present_wait_us{ 0 };

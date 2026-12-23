@@ -84,6 +84,7 @@ target_link_options(eka2l1-web PRIVATE
     "-msimd128"
     "-sMODULARIZE=1"
     "-sEXPORT_ES6=1"
+    "-sINCOMING_MODULE_JS_API=canvas,locateFile,mainScriptUrlOrBlob,wasmBinary,print,printErr,onAbort,preRun,postRun,onRuntimeInitialized,noExitRuntime,setStatus"
     "-sENVIRONMENT=web,worker"
     "-sPTHREAD_POOL_SIZE=6"
     "-sOFFSCREENCANVAS_SUPPORT=1"
@@ -100,5 +101,5 @@ target_link_options(eka2l1-web PRIVATE
     "-sEXIT_RUNTIME=0"
     "-sNO_EXIT_RUNTIME=1"
     "-sEXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]"
-    "-sEXPORTED_RUNTIME_METHODS=[\"FS\",\"UTF8ToString\",\"stringToUTF8\",\"lengthBytesUTF8\",\"HEAP8\",\"HEAPF32\",\"ccall\",\"cwrap\"]"
+    "-sEXPORTED_RUNTIME_METHODS=[\"FS\",\"UTF8ToString\",\"stringToUTF8\",\"lengthBytesUTF8\",\"HEAP8\",\"HEAPU8\",\"HEAPF32\",\"ccall\",\"cwrap\"]"
     "--preload-file" "${EKA2L1_WEB_PRELOAD_DIR}@/")

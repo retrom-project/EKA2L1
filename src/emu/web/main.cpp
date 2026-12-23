@@ -152,6 +152,9 @@ namespace eka2l1::web {
                 }
                 st.stats.last_present_ms = now_ms;
                 ++st.stats.total_frames;
+                st.presented_frames.store(st.stats.total_frames, std::memory_order_relaxed);
+                st.presented_width.store(width, std::memory_order_relaxed);
+                st.presented_height.store(height, std::memory_order_relaxed);
 
                 st.stats.timestamps_ms[st.stats.ts_head] = now_ms;
                 st.stats.ts_head = (st.stats.ts_head + 1) % st.stats.timestamps_ms.size();
@@ -991,6 +994,25 @@ namespace eka2l1::web {
 }
 
 extern "C" {
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_abi_version() {
+        return 1;
+    }
+
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_frame_count() {
+        auto *st = eka2l1::web::g_session.get();
+        return st ? static_cast<std::uint32_t>(st->presented_frames.load(std::memory_order_relaxed)) : 0u;
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_screen_width() {
+        auto *st = eka2l1::web::g_session.get();
+        return st ? st->presented_width.load(std::memory_order_relaxed) : 0;
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_screen_height() {
+        auto *st = eka2l1::web::g_session.get();
+        return st ? st->presented_height.load(std::memory_order_relaxed) : 0;
+    }
+
     EMSCRIPTEN_KEEPALIVE int eka2l1_web_init() {
         std::lock_guard<std::mutex> lock(eka2l1::web::g_lifecycle_mutex);
         if (eka2l1::web::g_session) {
