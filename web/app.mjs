@@ -539,7 +539,14 @@ async function initCore() {
       } else if (ev.type === "first-frame") {
         appendLog(`First guest frame presented: ${ev.payload.width}x${ev.payload.height}`);
       } else if (ev.type === "screen-mode") {
-        appendLog(`Screen mode: ${ev.payload.width}x${ev.payload.height} rot=${ev.payload.rotation}°`);
+        const w = ev.payload?.width || 0;
+        const h = ev.payload?.height || 0;
+        if (w > 0 && h > 0) {
+          canvas.style.width = `${w}px`;
+          canvas.style.height = `${h}px`;
+          canvas.style.aspectRatio = `${w} / ${h}`;
+        }
+        appendLog(`Screen mode: ${w}x${h} rot=${ev.payload.rotation}°`);
       } else if (ev.type === "app-exited") {
         appendLog(`App exited uid=0x${(ev.payload.uid >>> 0).toString(16)} type=${ev.payload.exitType} reason=${ev.payload.reason} cat=${ev.payload.category} ${ev.payload.description || ""}`, "warn");
         $("btnStop").disabled = true;
@@ -621,6 +628,10 @@ async function initCore() {
     stopApp: () => sendCommand(() => mod._eka2l1_web_stop_app(), "stop app"),
     sendKey: (code, pressed) => mod._eka2l1_web_key(code, pressed ? 1 : 0),
     sendTouch: (id, x, y, action) => mod._eka2l1_web_touch(id, x, y, action),
+    setRotation: (deg) => {
+      userRotation = ((deg % 360) + 360) % 360;
+      mod._eka2l1_web_set_rotation(userRotation);
+    },
     enableAudio: () => ensureAudioStarted(),
     shutdown: () => {
       if (audioPumpTimer) clearInterval(audioPumpTimer);

@@ -155,20 +155,21 @@ async function main() {
     if (opts.archive || opts.rom) {
       gameResult = await page.evaluate(async (cfg) => {
         const api = window.__eka2l1Test;
+        const encPath = (p) => "/fixtures/" + p.split("/").map(encodeURIComponent).join("/");
         if (cfg.archive) {
-          await api.installArchiveUrl(`/fixtures/${cfg.archive}`, cfg.archive.split("/").pop());
+          await api.installArchiveUrl(encPath(cfg.archive), "firmware.zip");
         } else if (cfg.rom) {
           await api.installRomUrl(
-            `/fixtures/${cfg.rom}`,
-            cfg.rpkg ? `/fixtures/${cfg.rpkg}` : ""
+            encPath(cfg.rom),
+            cfg.rpkg ? encPath(cfg.rpkg) : ""
           );
         }
         const booted = await api.bootDevice(0, cfg.cpu);
-        for (const s of cfg.sis) {
-          await api.installSisUrl(`/fixtures/${s}`, s.split("/").pop(), 1);
+        for (let i = 0; i < cfg.sis.length; i++) {
+          await api.installSisUrl(encPath(cfg.sis[i]), `game_${i}.sisx`, 1);
         }
         if (cfg.ngage) {
-          await api.installNgageUrl(`/fixtures/${cfg.ngage}`, cfg.ngage.split("/").pop());
+          await api.installNgageUrl(encPath(cfg.ngage), "card.zip");
         }
         const apps = await api.listApps();
         let launched = null;

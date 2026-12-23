@@ -188,9 +188,11 @@ namespace eka2l1::drivers {
                 }
             }
         } else {
+#if !EKA2L1_PLATFORM(WEB)
             if ((minor_gl >= 3) || is_gles) {
                 feature_flags_ |= OGL_FEATURE_SUPPORT_ETC2;
             }
+#endif
         }
 
         std::int32_t ext_count = 0;
@@ -198,7 +200,9 @@ namespace eka2l1::drivers {
 
         for (std::int32_t i = 0; i < ext_count; i++) {
             const GLubyte *next_extension = glGetStringi(GL_EXTENSIONS, i);
-            if (strcmp(reinterpret_cast<const char*>(next_extension), "GL_ARB_ES3_compatibility") == 0) {
+            if (strcmp(reinterpret_cast<const char*>(next_extension), "GL_ARB_ES3_compatibility") == 0
+                || strcmp(reinterpret_cast<const char*>(next_extension), "WEBGL_compressed_texture_etc") == 0
+                || strcmp(reinterpret_cast<const char*>(next_extension), "GL_WEBGL_compressed_texture_etc") == 0) {
                 feature_flags_ |= OGL_FEATURE_SUPPORT_ETC2;
             }
 

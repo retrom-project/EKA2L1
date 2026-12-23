@@ -223,6 +223,12 @@ namespace eka2l1::drivers {
 
                 converted_data.resize(4 * size.x * size.y);
                 PVRTDecompressPVRTC(data, is_2bit, size.x, size.y, 0, converted_data.data());
+                if ((internal_format == drivers::texture_format::pvrtc_4bppv1_rgb)
+                    || (internal_format == drivers::texture_format::pvrtc_2bppv1_rgb)) {
+                    for (std::size_t idx = 3; idx < converted_data.size(); idx += 4) {
+                        converted_data[idx] = 255;
+                    }
+                }
 
                 data = converted_data.data();
             }

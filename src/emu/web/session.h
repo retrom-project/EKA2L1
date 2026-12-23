@@ -95,6 +95,7 @@ namespace eka2l1::web {
         std::atomic<bool> mounted{ false };
         std::atomic<bool> paused{ false };
         std::atomic<int> user_rotation{ 0 };
+        std::atomic<bool> rotation_dirty{ false };
         std::atomic<std::uint64_t> loop_ticks{ 0 };
         std::atomic<std::uint64_t> launch_generation{ 0 };
         kernel::uid running_thread_id = 0;
@@ -104,6 +105,7 @@ namespace eka2l1::web {
         std::mutex present_mutex;
         int present_status[2] = { 0, 0 };
         int present_slot = 0;
+        vec2 last_surface_size{ 0, 0 };
 
         std::mutex cmd_mutex;
         std::condition_variable cmd_cv;

@@ -192,6 +192,17 @@ namespace eka2l1::web {
                 std::swap(output_size.x, output_size.y);
             }
 
+            if (output_size != st.last_surface_size) {
+                // Drain the other double-buffer slot before updating surface
+                // dimensions so the graphics worker is idle when reading new_surface_size_.
+                st.graphics->wait_for(&st.present_status[slot ^ 1]);
+                if (st.stop.load(std::memory_order_acquire)) {
+                    return;
+                }
+                st.graphics->update_surface_size(output_size);
+                st.last_surface_size = output_size;
+            }
+
             drivers::graphics_command_builder builder;
             builder.set_swapchain_size(output_size);
             builder.backup_state();
@@ -647,13 +658,22 @@ namespace eka2l1::web {
 
                     std::uint32_t target_uid = cmd.num1;
                     if (target_uid == 0) {
-                        // Pick the first visible app on drive E if UID is omitted.
+                        // Prefer the first visible app on drive E, then fall back to any non-Z visible app (e.g. C:).
+                        std::uint32_t fallback_uid = 0;
                         for (const auto &reg : applist->get_registerations()) {
-                            if (reg.land_drive == drive_e && reg.mandatory_info.uid != 0
-                                && !reg.caps.is_hidden) {
+                            if (reg.mandatory_info.uid == 0 || reg.caps.is_hidden) {
+                                continue;
+                            }
+                            if (reg.land_drive == drive_e) {
                                 target_uid = reg.mandatory_info.uid;
                                 break;
                             }
+                            if (reg.land_drive != drive_z && fallback_uid == 0) {
+                                fallback_uid = reg.mandatory_info.uid;
+                            }
+                        }
+                        if (target_uid == 0) {
+                            target_uid = fallback_uid;
                         }
                     }
 
@@ -806,6 +826,12 @@ namespace eka2l1::web {
                 }
 
                 deliver_inputs(st);
+
+                if (st.rotation_dirty.exchange(false, std::memory_order_acq_rel) && st.winserv) {
+                    if (auto *scr = st.winserv->get_screens()) {
+                        submit_screen_frame(st, scr);
+                    }
+                }
 
                 if (st.paused.load(std::memory_order_acquire)) {
                     st.sys->pause();
@@ -1095,6 +1121,8 @@ extern "C" {
         }
         const int norm = ((degrees % 360) + 360) % 360;
         st->user_rotation.store(norm, std::memory_order_relaxed);
+        st->rotation_dirty.store(true, std::memory_order_release);
+        eka2l1::web::break_core_idling(*st);
     }
 
     EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_log_filter(const char *filter) {
