@@ -26,8 +26,23 @@
 #include <common/fileutils.h>
 #include <common/log.h>
 #include <common/path.h>
+#include <common/platform.h>
+#include <common/virtualmem.h>
 
 #include <loader/rom.h>
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+
+#if !EKA2L1_PLATFORM(WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace eka2l1::loader {
     enum class file_attrib {
@@ -298,6 +313,326 @@ namespace eka2l1::loader {
         }
 
         return romf;
+    }
+
+    host_path resolve_rom_source_path(const host_path &path) {
+        const host_path pointer_path(path.utf8() + ".path");
+        if (!common::exists(pointer_path)) {
+            return path;
+        }
+        common::ro_std_file_stream stream(pointer_path, true);
+        if (!stream.valid()) {
+            return path;
+        }
+        const std::uint64_t sz = stream.size();
+        if (sz == 0 || sz > 4096) {
+            return path;
+        }
+        std::string target(static_cast<std::size_t>(sz), '\0');
+        if (stream.read(target.data(), target.size()) != target.size()) {
+            return path;
+        }
+        while (!target.empty()
+            && (target.back() == '\n' || target.back() == '\r' || target.back() == ' ' || target.back() == '\t')) {
+            target.pop_back();
+        }
+        return target.empty() ? path : host_path(target);
+    }
+
+    bool is_gzip_file(const host_path &path) {
+        const host_path resolved = resolve_rom_source_path(path);
+        std::uint8_t magic[2]{};
+#if EKA2L1_PLATFORM(WIN32)
+        FILE *f = common::open_c_file(resolved, "rb");
+        if (!f) {
+            return false;
+        }
+        const bool ok = fread(magic, 1, 2, f) == 2;
+        fclose(f);
+        return ok && magic[0] == 0x1F && magic[1] == 0x8B;
+#else
+        const int fd = ::open(resolved.utf8().c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        const ssize_t n = ::pread(fd, magic, 2, 0);
+        ::close(fd);
+        return n == 2 && magic[0] == 0x1F && magic[1] == 0x8B;
+#endif
+    }
+
+    bool load_rom_file_to_memory(const host_path &path, void *&out_buf, std::size_t &out_size, std::size_t &out_cap) {
+        out_buf = nullptr;
+        out_size = 0;
+        out_cap = 0;
+
+        constexpr std::size_t kChunkBytes = 256 * 1024;
+        constexpr std::size_t kMinRomBytes = 512;
+        constexpr std::size_t kMaxRomBytes = 512ULL * 1024ULL * 1024ULL;
+
+        const host_path resolved = resolve_rom_source_path(path);
+
+#if EKA2L1_PLATFORM(WIN32)
+        FILE *file = common::open_c_file(resolved, "rb");
+        if (!file) {
+            LOG_ERROR(LOADER, "Unable to open ROM file {}", resolved);
+            return false;
+        }
+        if (_fseeki64(file, 0, SEEK_END) != 0) {
+            fclose(file);
+            return false;
+        }
+        const __int64 file_len_signed = _ftelli64(file);
+        if (file_len_signed <= 0) {
+            fclose(file);
+            return false;
+        }
+        const std::uint64_t file_size = static_cast<std::uint64_t>(file_len_signed);
+        auto read_chunk_at = [file](const std::uint64_t off, void *dst, const std::size_t len) -> std::size_t {
+            if (_fseeki64(file, static_cast<__int64>(off), SEEK_SET) != 0) {
+                return 0;
+            }
+            return fread(dst, 1, len, file);
+        };
+        auto close_handle = [file]() { fclose(file); };
+#else
+        const int fd = ::open(resolved.utf8().c_str(), O_RDONLY);
+        if (fd < 0) {
+            LOG_ERROR(LOADER, "Unable to open ROM file {}", resolved);
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            return false;
+        }
+        const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
+        auto read_chunk_at = [fd](const std::uint64_t off, void *dst, const std::size_t len) -> std::size_t {
+            std::size_t done = 0;
+            auto *p = static_cast<std::uint8_t *>(dst);
+            while (done < len) {
+                const ssize_t n = ::pread(fd, p + done, len - done, static_cast<off_t>(off + done));
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if (n == 0) {
+                    break;
+                }
+                done += static_cast<std::size_t>(n);
+            }
+            return done;
+        };
+        auto close_handle = [fd]() { ::close(fd); };
+#endif
+
+        std::vector<std::uint8_t> in_buf(std::min<std::size_t>(kChunkBytes, static_cast<std::size_t>(file_size)));
+        const std::size_t first_got = read_chunk_at(0, in_buf.data(), in_buf.size());
+        if (first_got < 2) {
+            close_handle();
+            return false;
+        }
+
+        const bool is_gzip = (in_buf[0] == 0x1F && in_buf[1] == 0x8B);
+        if (!is_gzip) {
+            if (file_size < kMinRomBytes || file_size > kMaxRomBytes) {
+                close_handle();
+                LOG_ERROR(LOADER, "Raw ROM size {} out of bounds", file_size);
+                return false;
+            }
+            const std::size_t total = static_cast<std::size_t>(file_size);
+            void *buf = common::map_memory(total);
+            if (!buf || !common::commit(buf, total, prot_read_write)) {
+                if (buf) {
+                    common::unmap_memory(buf, total);
+                }
+                close_handle();
+                return false;
+            }
+            std::memcpy(buf, in_buf.data(), first_got);
+            std::size_t done = first_got;
+            while (done < total) {
+                const std::size_t take = std::min<std::size_t>(kChunkBytes, total - done);
+                const std::size_t got = read_chunk_at(done, static_cast<std::uint8_t *>(buf) + done, take);
+                if (got != take) {
+                    common::unmap_memory(buf, total);
+                    close_handle();
+                    return false;
+                }
+                done += got;
+            }
+            close_handle();
+            out_buf = buf;
+            out_size = total;
+            out_cap = total;
+            return true;
+        }
+
+        if (file_size < 18) {
+            close_handle();
+            return false;
+        }
+
+        std::uint8_t trailer[4]{};
+        std::uint32_t isize_hint = 0;
+        if (read_chunk_at(file_size - 4, trailer, 4) == 4) {
+            isize_hint = static_cast<std::uint32_t>(trailer[0])
+                | (static_cast<std::uint32_t>(trailer[1]) << 8)
+                | (static_cast<std::uint32_t>(trailer[2]) << 16)
+                | (static_cast<std::uint32_t>(trailer[3]) << 24);
+        }
+
+        std::size_t cap = (isize_hint >= kMinRomBytes && isize_hint <= kMaxRomBytes)
+            ? static_cast<std::size_t>(isize_hint)
+            : std::clamp<std::size_t>(static_cast<std::size_t>(std::min<std::uint64_t>(file_size * 2ULL, kMaxRomBytes)),
+                1024 * 1024, kMaxRomBytes);
+
+        void *buf = common::map_memory(cap);
+        if (!buf || !common::commit(buf, cap, prot_read_write)) {
+            if (buf) {
+                common::unmap_memory(buf, cap);
+            }
+            close_handle();
+            return false;
+        }
+
+        z_stream zs{};
+        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+            common::unmap_memory(buf, cap);
+            close_handle();
+            return false;
+        }
+
+        std::uint64_t file_pos = first_got;
+        zs.next_in = in_buf.data();
+        zs.avail_in = static_cast<uInt>(first_got);
+        std::size_t total_out = 0;
+
+        auto fail_gzip = [&]() {
+            inflateEnd(&zs);
+            common::unmap_memory(buf, cap);
+            close_handle();
+            return false;
+        };
+
+        auto refill_input = [&]() -> bool {
+            if (zs.avail_in > 0) {
+                return true;
+            }
+            if (file_pos >= file_size) {
+                return false;
+            }
+            const std::size_t take = static_cast<std::size_t>(
+                std::min<std::uint64_t>(kChunkBytes, file_size - file_pos));
+            if (in_buf.size() < take) {
+                in_buf.resize(take);
+            }
+            const std::size_t got = read_chunk_at(file_pos, in_buf.data(), take);
+            if (got != take) {
+                return false;
+            }
+            file_pos += got;
+            zs.next_in = in_buf.data();
+            zs.avail_in = static_cast<uInt>(got);
+            return true;
+        };
+
+        while (true) {
+            if (zs.avail_in == 0 && !refill_input()) {
+                LOG_ERROR(LOADER, "Truncated gzip ROM stream in {}", resolved);
+                return fail_gzip();
+            }
+
+            if (total_out == cap) {
+                if (cap >= kMaxRomBytes) {
+                    LOG_ERROR(LOADER, "Gzip ROM exceeds {} byte maximum in {}", kMaxRomBytes, resolved);
+                    return fail_gzip();
+                }
+                const std::size_t new_cap = std::min<std::size_t>(
+                    kMaxRomBytes, std::max<std::size_t>(cap * 2, cap + 4 * 1024 * 1024));
+                void *new_buf = common::map_memory(new_cap);
+                if (!new_buf || !common::commit(new_buf, new_cap, prot_read_write)) {
+                    if (new_buf) {
+                        common::unmap_memory(new_buf, new_cap);
+                    }
+                    return fail_gzip();
+                }
+                std::memcpy(new_buf, buf, total_out);
+                common::unmap_memory(buf, cap);
+                buf = new_buf;
+                cap = new_cap;
+            }
+
+            const std::size_t space = cap - total_out;
+            const uInt avail_out = static_cast<uInt>(std::min<std::size_t>(space, static_cast<std::size_t>(0x7FFFFFFFU)));
+            zs.next_out = static_cast<std::uint8_t *>(buf) + total_out;
+            zs.avail_out = avail_out;
+
+            const int zret = inflate(&zs, Z_NO_FLUSH);
+            total_out += (avail_out - zs.avail_out);
+
+            if (zret == Z_STREAM_END) {
+                if (zs.avail_in == 0 && file_pos >= file_size) {
+                    break;
+                }
+                // Support concatenated multi-member gzip streams; reject non-gzip trailing garbage.
+                if (zs.avail_in == 0 && !refill_input()) {
+                    break;
+                }
+                if (zs.avail_in >= 2 && zs.next_in[0] == 0x1F && zs.next_in[1] == 0x8B) {
+                    if (inflateReset(&zs) != Z_OK) {
+                        return fail_gzip();
+                    }
+                    continue;
+                }
+                if (zs.avail_in == 1 && file_pos < file_size) {
+                    const std::uint8_t b0 = zs.next_in[0];
+                    std::uint8_t b1 = 0;
+                    if (b0 == 0x1F && read_chunk_at(file_pos, &b1, 1) == 1 && b1 == 0x8B) {
+                        in_buf[0] = b0;
+                        in_buf[1] = b1;
+                        file_pos += 1;
+                        const std::size_t more = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(kChunkBytes - 2, file_size - file_pos));
+                        if (more > 0) {
+                            if (read_chunk_at(file_pos, in_buf.data() + 2, more) != more) {
+                                return fail_gzip();
+                            }
+                            file_pos += more;
+                        }
+                        zs.next_in = in_buf.data();
+                        zs.avail_in = static_cast<uInt>(2 + more);
+                        if (inflateReset(&zs) != Z_OK) {
+                            return fail_gzip();
+                        }
+                        continue;
+                    }
+                }
+                LOG_ERROR(LOADER, "Trailing non-gzip data after ROM stream in {}", resolved);
+                return fail_gzip();
+            }
+
+            if (zret != Z_OK) {
+                LOG_ERROR(LOADER, "Gzip ROM inflate failed (code {}) in {}", zret, resolved);
+                return fail_gzip();
+            }
+        }
+
+        inflateEnd(&zs);
+        close_handle();
+
+        if (total_out < kMinRomBytes) {
+            common::unmap_memory(buf, cap);
+            LOG_ERROR(LOADER, "Inflated gzip ROM too small ({} bytes)", total_out);
+            return false;
+        }
+
+        out_buf = buf;
+        out_size = total_out;
+        out_cap = cap;
+        return true;
     }
 
     int defrag_rom(common::ro_stream *stream, common::wo_stream *dest_stream) {

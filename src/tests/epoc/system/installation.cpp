@@ -1,15 +1,27 @@
 #include <catch2/catch.hpp>
 
+#include <common/buffer.h>
 #include <common/cvt.h>
 #include <common/fileutils.h>
 #include <common/path.h>
+#include <common/platform.h>
+#include <common/virtualmem.h>
 #include <config/config.h>
+#include <loader/rom.h>
 #include <system/devices.h>
 #include <system/installation/archive.h>
 #include <system/installation/rpkg.h>
 #include <vfs/vfs.h>
 
+#include <zlib.h>
+
+#include <cstring>
 #include <fstream>
+#include <vector>
+
+#if !EKA2L1_PLATFORM(WIN32)
+#include <sys/stat.h>
+#endif
 
 using namespace eka2l1;
 
@@ -114,4 +126,176 @@ TEST_CASE("archive_firmware_variants_need_their_files", "[installation]") {
     REQUIRE(offered == variants);
     REQUIRE(devices.total() == 0);
     REQUIRE(!common::exists(eka2l1::host_path{add_path(fixture.root, "roms/tempfirmware/")}));
+}
+
+TEST_CASE("pkzip_rofs_and_gzip_rom_in_place_pointer_installation", "[installation]") {
+    auto append_u16 = [](std::vector<std::uint8_t> &out, const std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    };
+    auto append_u32 = [](std::vector<std::uint8_t> &out, const std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+    };
+    auto deflate_bytes = [](const std::string &src, const int window_bits) {
+        z_stream zs{};
+        REQUIRE(deflateInit2(&zs, 6, Z_DEFLATED, window_bits, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+        std::vector<std::uint8_t> dst(deflateBound(&zs, static_cast<uLong>(src.size())) + 64);
+        zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(src.data()));
+        zs.avail_in = static_cast<uInt>(src.size());
+        zs.next_out = dst.data();
+        zs.avail_out = static_cast<uInt>(dst.size());
+        REQUIRE(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        dst.resize(zs.total_out);
+        deflateEnd(&zs);
+        return dst;
+    };
+
+    firmware_fixture fixture;
+    const std::string readonly_dir = add_path(fixture.root, "readonly_src/");
+    common::create_directories(eka2l1::host_path{readonly_dir});
+
+    // Build a minimal PKZIP ROFS archive with DEFLATE entries
+    const std::vector<std::pair<std::string, std::string>> entries = {
+        { "Resource/Versions/Platform.txt", "SymbianOSMajorVersion=9\nSymbianOSMinorVersion=1\n" },
+        { "resource/versions/Product.txt", "Manufacturer=Test\nProduct=CASE-1\nModel=Case fixture\n" },
+        { "Private/12345678/Intro_Groove 01.mid", "sample-midi-payload" },
+    };
+    std::vector<std::uint8_t> zip_out;
+    std::vector<std::uint8_t> cd;
+    for (const auto &[name, data] : entries) {
+        const std::uint32_t local_off = static_cast<std::uint32_t>(zip_out.size());
+        const auto payload = deflate_bytes(data, -MAX_WBITS);
+        const std::uint32_t crc = static_cast<std::uint32_t>(
+            ::crc32(0L, reinterpret_cast<const Bytef *>(data.data()), static_cast<uInt>(data.size())));
+
+        append_u32(zip_out, 0x04034B50U);
+        append_u16(zip_out, 20);
+        append_u16(zip_out, 0);
+        append_u16(zip_out, 8);
+        append_u16(zip_out, 0);
+        append_u16(zip_out, 0x3821);
+        append_u32(zip_out, crc);
+        append_u32(zip_out, static_cast<std::uint32_t>(payload.size()));
+        append_u32(zip_out, static_cast<std::uint32_t>(data.size()));
+        append_u16(zip_out, static_cast<std::uint16_t>(name.size()));
+        append_u16(zip_out, 0);
+        zip_out.insert(zip_out.end(), name.begin(), name.end());
+        zip_out.insert(zip_out.end(), payload.begin(), payload.end());
+
+        append_u32(cd, 0x02014B50U);
+        append_u16(cd, 20);
+        append_u16(cd, 20);
+        append_u16(cd, 0);
+        append_u16(cd, 8);
+        append_u16(cd, 0);
+        append_u16(cd, 0x3821);
+        append_u32(cd, crc);
+        append_u32(cd, static_cast<std::uint32_t>(payload.size()));
+        append_u32(cd, static_cast<std::uint32_t>(data.size()));
+        append_u16(cd, static_cast<std::uint16_t>(name.size()));
+        append_u16(cd, 0);
+        append_u16(cd, 0);
+        append_u16(cd, 0);
+        append_u16(cd, 0);
+        append_u32(cd, 0);
+        append_u32(cd, local_off);
+        cd.insert(cd.end(), name.begin(), name.end());
+    }
+    const std::uint32_t cd_off = static_cast<std::uint32_t>(zip_out.size());
+    zip_out.insert(zip_out.end(), cd.begin(), cd.end());
+    append_u32(zip_out, 0x06054B50U);
+    append_u16(zip_out, 0);
+    append_u16(zip_out, 0);
+    append_u16(zip_out, static_cast<std::uint16_t>(entries.size()));
+    append_u16(zip_out, static_cast<std::uint16_t>(entries.size()));
+    append_u32(zip_out, static_cast<std::uint32_t>(cd.size()));
+    append_u32(zip_out, cd_off);
+    append_u16(zip_out, 0);
+
+    // Build a minimal synthetic EKA2 ROM and gzip it
+    std::string raw_rom(512, '\0');
+    const std::uint32_t rom_base = 0x80000000U;
+    const std::uint32_t dir_off = 512;
+    const std::uint32_t rdl_off = 516;
+    raw_rom.resize(528, '\0');
+    const std::uint32_t rom_size = static_cast<std::uint32_t>(raw_rom.size());
+    const std::uint32_t rdl_addr = rom_base + rdl_off;
+    const std::uint32_t dir_addr = rom_base + dir_off;
+    const std::uint32_t dir_size = 4;
+    const std::uint32_t rdl_count = 1;
+    std::memcpy(raw_rom.data() + 140, &rom_base, 4);
+    std::memcpy(raw_rom.data() + 144, &rom_size, 4);
+    std::memcpy(raw_rom.data() + 148, &rdl_addr, 4);
+    std::memcpy(raw_rom.data() + dir_off, &dir_size, 4);
+    std::memcpy(raw_rom.data() + rdl_off, &rdl_count, 4);
+    std::memcpy(raw_rom.data() + rdl_off + 8, &dir_addr, 4);
+    const auto gz_rom = deflate_bytes(raw_rom, 16 + MAX_WBITS);
+
+    const std::string zip_path = add_path(readonly_dir, "symbian.zip");
+    const std::string rom_path = add_path(readonly_dir, "symbian.rom");
+    {
+        std::ofstream zf(zip_path, std::ios::binary);
+        zf.write(reinterpret_cast<const char *>(zip_out.data()), static_cast<std::streamsize>(zip_out.size()));
+    }
+    {
+        std::ofstream rf(rom_path, std::ios::binary);
+        rf.write(reinterpret_cast<const char *>(gz_rom.data()), static_cast<std::streamsize>(gz_rom.size()));
+    }
+#if !EKA2L1_PLATFORM(WIN32)
+    ::chmod(zip_path.c_str(), 0444);
+    ::chmod(rom_path.c_str(), 0444);
+#endif
+
+    device_manager devices(&fixture.conf);
+    REQUIRE(loader::install_rom_with_optional_rpkg(&devices, eka2l1::host_path{rom_path}, eka2l1::host_path{zip_path},
+        eka2l1::host_path{add_path(fixture.root, "roms/")}, eka2l1::host_path{add_path(fixture.root, "drives/z/")},
+        false, nullptr, nullptr, true) == device_installation_none);
+
+    REQUIRE(devices.total() == 1);
+    REQUIRE(devices.get("CASE-1") != nullptr);
+    REQUIRE(devices.get("CASE-1")->ver == epocver::epoc91);
+
+    // Read-only inputs must record `.path` pointers rather than copying payloads into drives/z or roms/
+#if !EKA2L1_PLATFORM(WIN32)
+    REQUIRE(common::exists(eka2l1::host_path{add_path(fixture.root, "drives/z/case-1.rpkg.path")}));
+    REQUIRE_FALSE(common::exists(eka2l1::host_path{add_path(fixture.root, "drives/z/case-1.rpkg")}));
+    REQUIRE(common::exists(eka2l1::host_path{add_path(fixture.root, "roms/case-1/SYM.ROM.path")}));
+    REQUIRE_FALSE(common::exists(eka2l1::host_path{add_path(fixture.root, "roms/case-1/SYM.ROM")}));
+#endif
+    // Non-metadata ROFS entries must NOT be extracted eagerly during in-place install
+    REQUIRE_FALSE(common::exists(eka2l1::host_path{add_path(fixture.root, "drives/z/case-1/Private/12345678/Intro_Groove 01.mid")}));
+    REQUIRE(common::exists(eka2l1::host_path{add_path(fixture.root, "drives/z/case-1/Resource/Versions/Platform.txt")}));
+
+    // Verify ROM loader transparently follows SYM.ROM.path + gunzips it
+    void *rom_buf = nullptr;
+    std::size_t rom_len = 0;
+    std::size_t rom_cap = 0;
+    REQUIRE(loader::load_rom_file_to_memory(eka2l1::host_path{add_path(fixture.root, "roms/case-1/SYM.ROM")},
+        rom_buf, rom_len, rom_cap));
+    REQUIRE(rom_len == raw_rom.size());
+    REQUIRE(std::memcmp(rom_buf, raw_rom.data(), rom_len) == 0);
+    common::ro_buf_stream rom_stream(static_cast<std::uint8_t *>(rom_buf), rom_len);
+    auto parsed_rom = loader::load_rom(&rom_stream);
+    REQUIRE(parsed_rom.has_value());
+
+    // Verify rom_file_system mounts the read-only PKZIP via `.rpkg.path` and inflates the MIDI entry
+    io_system io;
+    auto rom_fs = create_rom_filesystem(&(*parsed_rom), nullptr, epocver::epoc91, "CASE-1");
+    io.add_filesystem(rom_fs);
+    REQUIRE(io.mount_physical_path(drive_z, drive_media::rom, io_attrib_internal | io_attrib_write_protected,
+        eka2l1::host_path{add_path(fixture.root, "drives/z/")}));
+    auto midi = io.open_file(eka2l1::guest_path{u"Z:\\PRIVATE\\12345678\\intro_groove 01.MID"}, READ_MODE | BIN_MODE);
+    REQUIRE(midi != nullptr);
+    std::string payload(static_cast<std::size_t>(midi->size()), '\0');
+    REQUIRE(midi->read_file(payload.data(), 1, static_cast<std::uint32_t>(payload.size())) == 19);
+    REQUIRE(payload == "sample-midi-payload");
+
+    common::unmap_memory(rom_buf, rom_cap);
+#if !EKA2L1_PLATFORM(WIN32)
+    ::chmod(zip_path.c_str(), 0644);
+    ::chmod(rom_path.c_str(), 0644);
+#endif
 }

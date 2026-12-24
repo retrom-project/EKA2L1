@@ -25,31 +25,102 @@
 
 #include <loader/rom.h>
 
+#include <vfs/rpkg_archive.h>
 #include <vfs/vfs.h>
 
 #include <common/algorithm.h>
+#include <common/buffer.h>
 #include <common/cvt.h>
 #include <common/fileutils.h>
 #include <common/log.h>
 #include <common/path.h>
 #include <common/platform.h>
 #include <common/pystr.h>
+#include <common/virtualmem.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <unordered_set>
 #include <vector>
 
-namespace eka2l1::loader {
-    bool should_install_requires_additional_rpkg(const host_path &path) {
-        common::ro_std_file_stream rom_file_stream(path, true);
+#if !EKA2L1_PLATFORM(WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
-        if (!rom_file_stream.valid()) {
+namespace eka2l1::loader {
+    static bool write_path_pointer_file(const host_path &pointer_path, const host_path &target_path) {
+        common::create_directories(pointer_path.parent());
+        common::wo_std_file_stream wf(pointer_path, true);
+        if (!wf.valid()) {
             return false;
         }
+        const std::string &utf8 = target_path.utf8();
+        return wf.write(utf8.data(), utf8.size()) == utf8.size();
+    }
 
-        auto rom_parse = load_rom(reinterpret_cast<common::ro_stream *>(&rom_file_stream));
+    // Place an archive or ROM in-place without falling back to a cross-backend full copy.
+    // Read-only files (such as WasmFS ContentFile mounts) and cross-device paths record a
+    // tiny `.path` pointer file instead of copying megabytes into MemoryBackend.
+    static bool place_in_place_or_pointer(const host_path &src, const host_path &dest, const host_path &pointer_dest) {
+        common::create_directories(dest.parent());
+#if !EKA2L1_PLATFORM(WIN32)
+        struct stat st{};
+        if (::stat(src.utf8().c_str(), &st) != 0) {
+            return false;
+        }
+        const bool is_read_only = (st.st_mode & 0222) == 0;
+        if (!is_read_only && ::rename(src.utf8().c_str(), dest.utf8().c_str()) == 0) {
+            common::invalidate_folded_directory_indexes();
+            return true;
+        }
+        return write_path_pointer_file(pointer_dest, src);
+#else
+        if (common::move_file(src, dest)) {
+            return true;
+        }
+        return write_path_pointer_file(pointer_dest, src);
+#endif
+    }
+
+    static bool should_extract_rpkg_metadata_rel(const std::string &rel_lower) {
+        if (rel_lower.rfind("resource/versions/", 0) == 0 || rel_lower.rfind("system/versions/", 0) == 0) {
+            return true;
+        }
+        if (rel_lower == "resource/bootdata/languages.txt" || rel_lower == "system/bootdata/languages.txt"
+            || rel_lower == "resource/apps/productinfo.ini" || rel_lower == "sys/bin/hal.dll"
+            || rel_lower == "system/libs/hal.dll") {
+            return true;
+        }
+        if (rel_lower.rfind("system/install/series", 0) == 0 || rel_lower.rfind("system/install/uiq", 0) == 0
+            || rel_lower.rfind("system/install/dev", 0) == 0 || rel_lower.rfind("system/install/sonyericsson", 0) == 0) {
+            return true;
+        }
+        return false;
+    }
+
+    bool should_install_requires_additional_rpkg(const host_path &path) {
+        std::optional<rom> rom_parse;
+        if (is_gzip_file(path)) {
+            void *buf = nullptr;
+            std::size_t sz = 0;
+            std::size_t cap = 0;
+            if (!load_rom_file_to_memory(path, buf, sz, cap)) {
+                return false;
+            }
+            common::ro_buf_stream mem_stream(static_cast<std::uint8_t *>(buf), sz);
+            rom_parse = load_rom(reinterpret_cast<common::ro_stream *>(&mem_stream));
+            common::unmap_memory(buf, cap);
+        } else {
+            common::ro_std_file_stream rom_file_stream(path, true);
+            if (!rom_file_stream.valid()) {
+                return false;
+            }
+            rom_parse = load_rom(reinterpret_cast<common::ro_stream *>(&rom_file_stream));
+        }
+
         if (!rom_parse.has_value()) {
             return false;
         }
@@ -80,18 +151,7 @@ namespace eka2l1::loader {
                 c = static_cast<char>(c - 'A' + 'a');
             }
         }
-        if (rel.rfind("resource/versions/", 0) == 0 || rel.rfind("system/versions/", 0) == 0) {
-            return true;
-        }
-        if (rel == "resource/bootdata/languages.txt" || rel == "system/bootdata/languages.txt"
-            || rel == "resource/apps/productinfo.ini" || rel == "sys/bin/hal.dll" || rel == "system/libs/hal.dll") {
-            return true;
-        }
-        if (rel.rfind("system/install/series", 0) == 0 || rel.rfind("system/install/uiq", 0) == 0
-            || rel.rfind("system/install/dev", 0) == 0 || rel.rfind("system/install/sonyericsson", 0) == 0) {
-            return true;
-        }
-        return false;
+        return should_extract_rpkg_metadata_rel(rel);
     }
 
     static bool skip_rpkg_payload(FILE *f, const std::uint64_t data_size) {
@@ -166,7 +226,6 @@ namespace eka2l1::loader {
 
     device_installation_error install_rom(device_manager *dvcmngr, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb) {
         const host_path temp_z_path(eka2l1::add_path(drives_z_resident_path, "temp\\"));
-        common::ro_std_file_stream rom_file_stream(path, true);
         progress_changed_callback wrapped_cb_1 = nullptr;
 
         if (progress_cb) {
@@ -175,7 +234,20 @@ namespace eka2l1::loader {
             };
         }
 
-        const bool err = loader::dump_rom_files(reinterpret_cast<common::ro_stream *>(&rom_file_stream), temp_z_path, wrapped_cb_1, cancel_cb);
+        bool err = false;
+        if (is_gzip_file(path)) {
+            void *rom_buf = nullptr;
+            std::size_t rom_sz = 0;
+            std::size_t rom_cap = 0;
+            if (load_rom_file_to_memory(path, rom_buf, rom_sz, rom_cap)) {
+                common::ro_buf_stream mem_stream(static_cast<std::uint8_t *>(rom_buf), rom_sz);
+                err = loader::dump_rom_files(reinterpret_cast<common::ro_stream *>(&mem_stream), temp_z_path, wrapped_cb_1, cancel_cb);
+                common::unmap_memory(rom_buf, rom_cap);
+            }
+        } else {
+            common::ro_std_file_stream rom_file_stream(path, true);
+            err = loader::dump_rom_files(reinterpret_cast<common::ro_stream *>(&rom_file_stream), temp_z_path, wrapped_cb_1, cancel_cb);
+        }
 
         if (!err) {
             common::delete_folder(temp_z_path);
@@ -280,8 +352,9 @@ namespace eka2l1::loader {
         common::create_directories(rom_directory);
 
         const host_path rom_dest{ add_path(rom_directory, "SYM.ROM") };
+        const host_path rom_pointer{ rom_dest.utf8() + ".path" };
         const bool placed = mount_rpkg_in_place
-            ? common::move_file(rom_path, rom_dest)
+            ? place_in_place_or_pointer(rom_path, rom_dest, rom_pointer)
             : common::copy_file(rom_path, rom_dest, true);
         if (!placed) {
             return device_installation_rom_fail_to_copy;
@@ -297,132 +370,187 @@ namespace eka2l1::loader {
     device_installation_error install_rpkg(device_manager *dvcmngr, const host_path &path, const host_path &devices_rom_path,
         std::string &firmware_code_ret, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb,
         const bool mount_in_place) {
-        FILE *f = common::open_c_file(path, "rb");
-
-        if (!f) {
+        if (!common::exists(path)) {
             return device_installation_not_exist;
         }
 
-        fseek(f, 0, SEEK_END);
+        const host_path folder_extracted(add_path(devices_rom_path, "temp\\"));
+        std::uint32_t machine_uid = 0;
 
-        // Total steps is 10. For progress reporting.
-        const std::size_t total_size = ftell(f) * 10 / 9;
+        if (rpkg_archive::is_pkzip_file(path)) {
+            auto archive = rpkg_archive::open(path);
+            if (!archive) {
+                return device_installation_rpkg_corrupt;
+            }
+            const auto &keys = archive->file_keys();
+            const std::size_t total = std::max<std::size_t>(1, keys.size() * 10 / 9);
+            std::size_t done = 0;
+            bool extraction_failed = false;
 
-        fseek(f, 0, SEEK_SET);
+            common::create_directories(folder_extracted);
 
-        rpkg_header header;
+            for (const std::string &key : keys) {
+                if (cancel_cb && cancel_cb()) {
+                    extraction_failed = true;
+                    break;
+                }
+                const auto *rec = archive->find_file(key);
+                if (!rec) {
+                    continue;
+                }
+                if (!mount_in_place || should_extract_rpkg_metadata_rel(rec->rel_lower)) {
+                    const host_path dest = folder_extracted.resolve_guest(guest_path::from_utf8(rec->rel_orig));
+                    if (!archive->extract_to_file(*rec, dest)) {
+                        extraction_failed = true;
+                        break;
+                    }
+                }
+                ++done;
+                if (progress_cb) {
+                    progress_cb(done, total);
+                }
+            }
 
-        std::size_t total_read_size = 0;
+            if (cancel_cb && cancel_cb()) {
+                common::delete_folder(folder_extracted);
+                return device_installation_general_failure;
+            }
+            if (extraction_failed) {
+                common::delete_folder(folder_extracted);
+                return device_installation_rpkg_corrupt;
+            }
+            machine_uid = determine_rpkg_machine_uid(folder_extracted);
+        } else {
+            FILE *f = common::open_c_file(path, "rb");
 
-        if (fread(&header.magic, 4, 4, f) != 4) {
-            return device_installation_insufficent;
-        }
+            if (!f) {
+                return device_installation_not_exist;
+            }
 
-        total_read_size = 16;
-        std::uint8_t is_ver_one = 1;
+            fseek(f, 0, SEEK_END);
 
-        if ((header.magic[0] == 'R') && (header.magic[1] == 'P') && (header.magic[2] == 'K')) {
-            switch (header.magic[3]) {
-            case 'G':
-                is_ver_one = 1;
-                break;
+            // Total steps is 10. For progress reporting.
+            const std::size_t total_size = ftell(f) * 10 / 9;
 
-            case '2':
-                is_ver_one = 0;
-                break;
+            fseek(f, 0, SEEK_SET);
 
-            default:
+            rpkg_header header;
+
+            std::size_t total_read_size = 0;
+
+            if (fread(&header.magic, 4, 4, f) != 4) {
+                fclose(f);
+                return device_installation_insufficent;
+            }
+
+            total_read_size = 16;
+            std::uint8_t is_ver_one = 1;
+
+            if ((header.magic[0] == 'R') && (header.magic[1] == 'P') && (header.magic[2] == 'K')) {
+                switch (header.magic[3]) {
+                case 'G':
+                    is_ver_one = 1;
+                    break;
+
+                case '2':
+                    is_ver_one = 0;
+                    break;
+
+                default:
+                    fclose(f);
+                    return device_installation_rpkg_corrupt;
+                }
+            } else {
                 fclose(f);
                 return device_installation_rpkg_corrupt;
             }
-        }
 
-        total_read_size += fread(&header.major_rom, 1, 1, f);
-        total_read_size += fread(&header.minor_rom, 1, 1, f);
-        total_read_size += fread(&header.build_rom, 1, 2, f);
-        total_read_size += fread(&header.count, 1, 4, f);
+            total_read_size += fread(&header.major_rom, 1, 1, f);
+            total_read_size += fread(&header.minor_rom, 1, 1, f);
+            total_read_size += fread(&header.build_rom, 1, 2, f);
+            total_read_size += fread(&header.count, 1, 4, f);
 
-        header.machine_uid = 0;
-        header.header_size = 0;
+            header.machine_uid = 0;
+            header.header_size = 0;
 
-        if (!is_ver_one) {
-            total_read_size += fread(&header.header_size, 1, 4, f);
-            total_read_size += fread(&header.machine_uid, 1, 4, f);
-        } else {
-            header.header_size = 24;
-        }
-
-        if (total_read_size != header.header_size) {
-            fclose(f);
-            return device_installation_rpkg_corrupt;
-        }
-
-        // An RPKG usually contains many files in the same directory. Keep this
-        // cache local to one extraction so repeated entries do not stat the same
-        // directory hierarchy again, without retaining stale filesystem state.
-        std::unordered_set<host_path> created_directories;
-        std::uint32_t extracted_entries = 0;
-        bool extraction_failed = false;
-
-        while (!feof(f)) {
-            total_read_size = 0;
-
-            rpkg_entry entry;
-
-            total_read_size += fread(&entry.attrib, 1, 8, f);
-            total_read_size += fread(&entry.time, 1, 8, f);
-            total_read_size += fread(&entry.path_len, 1, 8, f);
-
-            if (total_read_size != 24) {
-                extraction_failed = total_read_size != 0 || ferror(f);
-                break;
-            }
-
-            entry.path.resize(entry.path_len);
-
-            total_read_size = 0;
-
-            total_read_size += fread(entry.path.data(), 1, entry.path_len * 2, f);
-            total_read_size += fread(&entry.data_size, 1, 8, f);
-
-            if (total_read_size != entry.path_len * 2 + 8) {
-                extraction_failed = true;
-                break;
-            }
-
-            if (mount_in_place && !should_extract_rpkg_metadata_entry(entry.path)) {
-                if (!skip_rpkg_payload(f, entry.data_size)) {
-                    extraction_failed = true;
-                    break;
-                }
+            if (!is_ver_one) {
+                total_read_size += fread(&header.header_size, 1, 4, f);
+                total_read_size += fread(&header.machine_uid, 1, 4, f);
             } else {
-                LOG_INFO(SYSTEM, "Extracting: {}", common::ucs2_to_utf8(entry.path));
+                header.header_size = 24;
+            }
 
-                if (!extract_file(devices_rom_path, f, entry, total_size, created_directories, progress_cb, cancel_cb)) {
+            if (total_read_size != header.header_size) {
+                fclose(f);
+                return device_installation_rpkg_corrupt;
+            }
+
+            // An RPKG usually contains many files in the same directory. Keep this
+            // cache local to one extraction so repeated entries do not stat the same
+            // directory hierarchy again, without retaining stale filesystem state.
+            std::unordered_set<host_path> created_directories;
+            std::uint32_t extracted_entries = 0;
+            bool extraction_failed = false;
+
+            while (!feof(f)) {
+                total_read_size = 0;
+
+                rpkg_entry entry;
+
+                total_read_size += fread(&entry.attrib, 1, 8, f);
+                total_read_size += fread(&entry.time, 1, 8, f);
+                total_read_size += fread(&entry.path_len, 1, 8, f);
+
+                if (total_read_size != 24) {
+                    extraction_failed = total_read_size != 0 || ferror(f);
+                    break;
+                }
+
+                entry.path.resize(entry.path_len);
+
+                total_read_size = 0;
+
+                total_read_size += fread(entry.path.data(), 1, entry.path_len * 2, f);
+                total_read_size += fread(&entry.data_size, 1, 8, f);
+
+                if (total_read_size != entry.path_len * 2 + 8) {
                     extraction_failed = true;
                     break;
                 }
+
+                if (mount_in_place && !should_extract_rpkg_metadata_entry(entry.path)) {
+                    if (!skip_rpkg_payload(f, entry.data_size)) {
+                        extraction_failed = true;
+                        break;
+                    }
+                } else {
+                    LOG_INFO(SYSTEM, "Extracting: {}", common::ucs2_to_utf8(entry.path));
+
+                    if (!extract_file(devices_rom_path, f, entry, total_size, created_directories, progress_cb, cancel_cb)) {
+                        extraction_failed = true;
+                        break;
+                    }
+                }
+                ++extracted_entries;
+
+                if (progress_cb) {
+                    progress_cb(ftell(f), total_size);
+                }
             }
-            ++extracted_entries;
 
-            if (progress_cb) {
-                progress_cb(ftell(f), total_size);
+            fclose(f);
+
+            if (cancel_cb && cancel_cb()) {
+                common::delete_folder(folder_extracted);
+                return device_installation_general_failure;
             }
-        }
 
-        fclose(f);
-
-        const host_path folder_extracted(add_path(devices_rom_path, "temp\\"));
-
-        if (cancel_cb && cancel_cb()) {
-            common::delete_folder(folder_extracted);
-            return device_installation_general_failure;
-        }
-
-        // Legacy RPKG dumps may leave the entry count uninitialized.
-        if (extraction_failed || (!is_ver_one && extracted_entries != header.count)) {
-            common::delete_folder(folder_extracted);
-            return device_installation_rpkg_corrupt;
+            // Legacy RPKG dumps may leave the entry count uninitialized.
+            if (extraction_failed || (!is_ver_one && extracted_entries != header.count)) {
+                common::delete_folder(folder_extracted);
+                return device_installation_rpkg_corrupt;
+            }
+            machine_uid = header.machine_uid;
         }
 
         if (progress_cb) {
@@ -454,7 +582,7 @@ namespace eka2l1::loader {
 
         // Rename temp folder to its product code
         eka2l1::common::move_file(folder_extracted, eka2l1::host_path{add_path(devices_rom_path, firmcode_low + "\\")});
-        const add_device_error err_adddvc = dvcmngr->add_new_device(firmcode, model, manufacturer, ver, header.machine_uid, isolate_drives);
+        const add_device_error err_adddvc = dvcmngr->add_new_device(firmcode, model, manufacturer, ver, machine_uid, isolate_drives);
 
         if (err_adddvc != add_device_none) {
             LOG_ERROR(SYSTEM, "This device ({}) failed to be install, revert all changes", firmcode);
@@ -465,8 +593,9 @@ namespace eka2l1::loader {
 
         if (mount_in_place) {
             const host_path rpkg_dest{ add_path(devices_rom_path, firmcode_low + ".rpkg") };
-            if (!common::move_file(path, rpkg_dest)) {
-                LOG_ERROR(SYSTEM, "Failed to place in-place RPKG archive at {}", rpkg_dest);
+            const host_path rpkg_pointer{ add_path(devices_rom_path, firmcode_low + ".rpkg.path") };
+            if (!place_in_place_or_pointer(path, rpkg_dest, rpkg_pointer)) {
+                LOG_ERROR(SYSTEM, "Failed to place in-place ROFS archive at {}", rpkg_dest);
                 common::delete_folder(eka2l1::host_path{add_path(devices_rom_path, firmcode_low + "\\")});
                 return device_installation_general_failure;
             }

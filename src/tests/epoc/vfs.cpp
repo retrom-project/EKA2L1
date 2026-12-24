@@ -1,13 +1,23 @@
 #include <catch2/catch.hpp>
 #include <common/algorithm.h>
+#include <common/buffer.h>
 #include <common/cvt.h>
 #include <common/crypt.h>
 #include <common/fileutils.h>
 #include <common/path.h>
 #include <common/types.h>
+#include <common/virtualmem.h>
+#include <loader/rom.h>
+#include <vfs/rpkg_archive.h>
 #include <vfs/vfs.h>
 
+#include <zlib.h>
+
+#include <cstring>
 #include <fstream>
+#include <map>
+#include <set>
+#include <sys/stat.h>
 
 TEST_CASE("uid_directory_listing_preserves_directories_and_untyped_files", "vfs") {
     const std::string root = "vfs_uid_listing";
@@ -171,6 +181,445 @@ TEST_CASE("physical_filesystem_is_case_insensitive_but_preserves_entry_case", "v
     REQUIRE(eka2l1::common::exists(eka2l1::host_path{root}.join("GameData/Renamed.Dat")));
     REQUIRE(io.delete_entry(eka2l1::guest_path{u"a:/gamedata/RENAMED.DAT"}));
     REQUIRE_FALSE(io.exist(eka2l1::guest_path{u"A:\\GameData\\Renamed.Dat"}));
+
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+}
+
+namespace {
+    struct test_zip_entry {
+        std::string name;
+        std::vector<std::uint8_t> data;
+        bool deflate = true;
+        bool corrupt_crc = false;
+    };
+
+    void append_u16(std::vector<std::uint8_t> &out, const std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+    }
+
+    void append_u32(std::vector<std::uint8_t> &out, const std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+        out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+    }
+
+    std::vector<std::uint8_t> raw_deflate(const std::vector<std::uint8_t> &src) {
+        z_stream zs{};
+        REQUIRE(deflateInit2(&zs, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+        std::vector<std::uint8_t> dst(deflateBound(&zs, static_cast<uLong>(src.size())) + 16);
+        zs.next_in = const_cast<Bytef *>(src.data());
+        zs.avail_in = static_cast<uInt>(src.size());
+        zs.next_out = dst.data();
+        zs.avail_out = static_cast<uInt>(dst.size());
+        REQUIRE(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        dst.resize(zs.total_out);
+        deflateEnd(&zs);
+        return dst;
+    }
+
+    std::vector<std::uint8_t> gzip_compress(const std::vector<std::uint8_t> &src) {
+        z_stream zs{};
+        REQUIRE(deflateInit2(&zs, 6, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+        std::vector<std::uint8_t> dst(deflateBound(&zs, static_cast<uLong>(src.size())) + 64);
+        zs.next_in = const_cast<Bytef *>(src.data());
+        zs.avail_in = static_cast<uInt>(src.size());
+        zs.next_out = dst.data();
+        zs.avail_out = static_cast<uInt>(dst.size());
+        REQUIRE(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        dst.resize(zs.total_out);
+        deflateEnd(&zs);
+        return dst;
+    }
+
+    std::vector<std::uint8_t> build_test_zip(const std::vector<test_zip_entry> &entries) {
+        std::vector<std::uint8_t> out;
+        std::vector<std::uint8_t> cd;
+
+        for (const auto &e : entries) {
+            const std::uint32_t local_off = static_cast<std::uint32_t>(out.size());
+            const std::uint16_t method = e.deflate ? 8 : 0;
+            const std::vector<std::uint8_t> payload = e.deflate ? raw_deflate(e.data) : e.data;
+            std::uint32_t crc = static_cast<std::uint32_t>(
+                ::crc32(0L, e.data.data(), static_cast<uInt>(e.data.size())));
+            if (e.corrupt_crc) {
+                crc ^= 0x12345678U;
+            }
+
+            // Local file header
+            append_u32(out, 0x04034B50U);
+            append_u16(out, 20);
+            append_u16(out, 0);
+            append_u16(out, method);
+            append_u16(out, 0);
+            append_u16(out, 0x3821); // 2008-01-01
+            append_u32(out, crc);
+            append_u32(out, static_cast<std::uint32_t>(payload.size()));
+            append_u32(out, static_cast<std::uint32_t>(e.data.size()));
+            append_u16(out, static_cast<std::uint16_t>(e.name.size()));
+            append_u16(out, 0);
+            out.insert(out.end(), e.name.begin(), e.name.end());
+            out.insert(out.end(), payload.begin(), payload.end());
+
+            // Central directory header
+            append_u32(cd, 0x02014B50U);
+            append_u16(cd, 20);
+            append_u16(cd, 20);
+            append_u16(cd, 0);
+            append_u16(cd, method);
+            append_u16(cd, 0);
+            append_u16(cd, 0x3821);
+            append_u32(cd, crc);
+            append_u32(cd, static_cast<std::uint32_t>(payload.size()));
+            append_u32(cd, static_cast<std::uint32_t>(e.data.size()));
+            append_u16(cd, static_cast<std::uint16_t>(e.name.size()));
+            append_u16(cd, 0);
+            append_u16(cd, 0);
+            append_u16(cd, 0);
+            append_u16(cd, 0);
+            append_u32(cd, 0);
+            append_u32(cd, local_off);
+            cd.insert(cd.end(), e.name.begin(), e.name.end());
+        }
+
+        const std::uint32_t cd_off = static_cast<std::uint32_t>(out.size());
+        out.insert(out.end(), cd.begin(), cd.end());
+
+        // End of Central Directory
+        append_u32(out, 0x06054B50U);
+        append_u16(out, 0);
+        append_u16(out, 0);
+        append_u16(out, static_cast<std::uint16_t>(entries.size()));
+        append_u16(out, static_cast<std::uint16_t>(entries.size()));
+        append_u32(out, static_cast<std::uint32_t>(cd.size()));
+        append_u32(out, cd_off);
+        append_u16(out, 0);
+        return out;
+    }
+
+    std::vector<std::uint8_t> make_uid_payload(const std::uint32_t u1, const std::uint32_t u2,
+        const std::uint32_t u3, const std::size_t extra_bytes = 64) {
+        std::array<std::uint32_t, 4> hdr{ u1, u2, u3, 0 };
+        hdr[3] = eka2l1::crypt::calculate_checked_uid_checksum(hdr.data());
+        std::vector<std::uint8_t> out(sizeof(hdr) + extra_bytes);
+        std::memcpy(out.data(), hdr.data(), sizeof(hdr));
+        for (std::size_t i = 0; i < extra_bytes; ++i) {
+            out[sizeof(hdr) + i] = static_cast<std::uint8_t>((i * 37 + 13) & 0xFF);
+        }
+        return out;
+    }
+
+    std::vector<std::uint8_t> build_synthetic_rom_image(const std::map<std::string, std::vector<std::uint8_t>> &files,
+        const std::uint32_t rom_base = 0x80000000U) {
+        struct node {
+            std::map<std::string, node> dirs;
+            std::map<std::string, std::vector<std::uint8_t>> files;
+        };
+        node root;
+        for (const auto &[path, data] : files) {
+            node *cur = &root;
+            std::size_t pos = 0;
+            while (true) {
+                const std::size_t slash = path.find('/', pos);
+                if (slash == std::string::npos) {
+                    cur->files[path.substr(pos)] = data;
+                    break;
+                }
+                cur = &cur->dirs[path.substr(pos, slash - pos)];
+                pos = slash + 1;
+            }
+        }
+
+        std::vector<std::uint8_t> buf(512, 0);
+        std::map<const std::vector<std::uint8_t> *, std::uint32_t> file_addrs;
+        auto write_payloads = [&](auto &&self, const node &n) -> void {
+            for (const auto &[name, data] : n.files) {
+                while (buf.size() % 4 != 0) buf.push_back(0);
+                file_addrs[&data] = rom_base + static_cast<std::uint32_t>(buf.size());
+                buf.insert(buf.end(), data.begin(), data.end());
+            }
+            for (const auto &[name, sub] : n.dirs) {
+                self(self, sub);
+            }
+        };
+        write_payloads(write_payloads, root);
+
+        auto write_dir = [&](auto &&self, const node &n) -> std::uint32_t {
+            std::map<std::string, std::uint32_t> subdir_addrs;
+            for (const auto &[name, sub] : n.dirs) {
+                subdir_addrs[name] = self(self, sub);
+            }
+            while (buf.size() % 4 != 0) buf.push_back(0);
+            const std::uint32_t dir_off = static_cast<std::uint32_t>(buf.size());
+            std::vector<std::uint8_t> entries_blob;
+            auto add_entry = [&](const std::string &name, const std::uint32_t sz, const std::uint32_t addr,
+                                 const std::uint8_t attrib) {
+                append_u32(entries_blob, sz);
+                append_u32(entries_blob, addr);
+                entries_blob.push_back(attrib);
+                entries_blob.push_back(static_cast<std::uint8_t>(name.size()));
+                for (const char c : name) {
+                    append_u16(entries_blob, static_cast<std::uint16_t>(static_cast<unsigned char>(c)));
+                }
+                if ((4 + entries_blob.size()) % 4 != 0) {
+                    append_u16(entries_blob, 0);
+                }
+            };
+            for (const auto &[name, addr] : subdir_addrs) {
+                add_entry(name, 0, addr, 0x10);
+            }
+            for (const auto &[name, data] : n.files) {
+                add_entry(name, static_cast<std::uint32_t>(data.size()), file_addrs.at(&data), 0x01);
+            }
+            const std::uint32_t dsize = static_cast<std::uint32_t>(4 + entries_blob.size());
+            append_u32(buf, dsize);
+            buf.insert(buf.end(), entries_blob.begin(), entries_blob.end());
+            return rom_base + dir_off;
+        };
+
+        const std::uint32_t root_dir_addr = write_dir(write_dir, root);
+        while (buf.size() % 4 != 0) buf.push_back(0);
+        const std::uint32_t rdl_addr = rom_base + static_cast<std::uint32_t>(buf.size());
+        append_u32(buf, 1);
+        append_u32(buf, 0);
+        append_u32(buf, root_dir_addr);
+
+        const std::uint32_t rom_size = static_cast<std::uint32_t>(buf.size());
+        std::memcpy(buf.data() + 140, &rom_base, 4);
+        std::memcpy(buf.data() + 144, &rom_size, 4);
+        std::memcpy(buf.data() + 148, &rdl_addr, 4);
+        return buf;
+    }
+}
+
+TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
+    const std::string root = "vfs_rofs_pkzip_test";
+    const std::string zroot = eka2l1::add_path(root, "z");
+    const std::string rofs_dir = eka2l1::add_path(root, "rofs_readonly");
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+    eka2l1::common::create_directories(eka2l1::host_path{eka2l1::add_path(zroot, "rm-409")});
+    eka2l1::common::create_directories(eka2l1::host_path{rofs_dir});
+
+    const auto rom_only_uid = make_uid_payload(0x10000079, 0x1000008D, 0x20001111, 128);
+    const auto rofs_deflate_uid = make_uid_payload(0x10000079, 0x1000008D, 0x20002222, 256);
+    const auto rofs_other_uid = make_uid_payload(0x10000079, 0x1000008D, 0x20009999, 256);
+    std::vector<std::uint8_t> seek_pattern(100 * 1024);
+    for (std::size_t i = 0; i < seek_pattern.size(); ++i) {
+        seek_pattern[i] = static_cast<std::uint8_t>((i * 73 + (i >> 8)) & 0xFF);
+    }
+
+    const auto rom_img = build_synthetic_rom_image({
+        { "rootfile.txt", { 'R', 'O', 'M', '!' } },
+        { "sys/bin/rom_only.dll", rom_only_uid },
+        { "romonly/nested.dat", { 1, 2, 3, 4, 5 } },
+    });
+    eka2l1::common::ro_buf_stream rom_stream(const_cast<std::uint8_t *>(rom_img.data()), rom_img.size());
+    auto rom_parsed = eka2l1::loader::load_rom(&rom_stream);
+    REQUIRE(rom_parsed.has_value());
+
+    const auto zip_bytes = build_test_zip({
+        { "resource/versions/sw.txt", { 'R', 'M', '-', '4', '0', '9' }, true, false },
+        { "sys/bin/rofs_typed.dll", rofs_deflate_uid, true, false },
+        { "sys/bin/rofs_wrong_uid.dll", rofs_other_uid, true, false },
+        { "sys/bin/rofs_store.bin", { 'S', 'T', 'O', 'R', 'E' }, false, false },
+        { "resource/data/empty.bin", {}, true, false },
+        { "resource/data/seektest.bin", seek_pattern, true, false },
+        { "resource/data/badcrc.bin", { 9, 8, 7, 6, 5, 4 }, true, true },
+    });
+
+    const std::string zip_path = eka2l1::add_path(rofs_dir, "symbian_rofs.zip");
+    {
+        std::ofstream zf(zip_path, std::ios::binary);
+        zf.write(reinterpret_cast<const char *>(zip_bytes.data()), static_cast<std::streamsize>(zip_bytes.size()));
+    }
+#if !EKA2L1_PLATFORM(WIN32)
+    ::chmod(zip_path.c_str(), 0444);
+#endif
+    {
+        std::ofstream ptr_file(eka2l1::add_path(zroot, "rm-409.rpkg.path"), std::ios::binary);
+        ptr_file << zip_path << "\n";
+    }
+
+    eka2l1::io_system io;
+    auto rom_fs = eka2l1::create_rom_filesystem(&(*rom_parsed), nullptr, epocver::epoc93fp2, "RM-409");
+    io.add_filesystem(rom_fs);
+    REQUIRE(io.mount_physical_path(drive_z, drive_media::rom, io_attrib_internal | io_attrib_write_protected,
+        eka2l1::host_path{zroot}));
+
+    // 1. ROM-fallback completeness (files, nested dirs, top-level root files, EKA2 system/libs remap)
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\rootfile.txt"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\romonly"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\romonly\\nested.dat"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\sys\\bin\\rom_only.dll"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\System\\Libs\\rom_only.dll"}));
+    REQUIRE(io.is_entry_in_rom(eka2l1::guest_path{u"Z:\\sys\\bin\\rom_only.dll"}));
+    REQUIRE_FALSE(io.is_entry_in_rom(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_typed.dll"}));
+
+    const auto rom_dir_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\romonly"});
+    REQUIRE(rom_dir_info.has_value());
+    REQUIRE(rom_dir_info->type == eka2l1::io_component_type::dir);
+    REQUIRE(io.is_directory(eka2l1::guest_path{u"Z:\\romonly"}));
+
+    const auto rom_file_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rom_only.dll"});
+    REQUIRE(rom_file_info.has_value());
+    REQUIRE(rom_file_info->type == eka2l1::io_component_type::file);
+    REQUIRE(rom_file_info->size == rom_only_uid.size());
+
+    // 2. PKZIP ROFS via .rpkg.path pointer (DEFLATE, STORE, empty, seek, CRC failure)
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\RESOURCE\\VERSIONS\\SW.TXT"}));
+    REQUIRE(io.exist(eka2l1::guest_path{u"Z:\\System\\Libs\\rofs_typed.dll"}));
+    {
+        auto f = io.open_file(eka2l1::guest_path{u"Z:\\resource\\versions\\sw.txt"}, READ_MODE | BIN_MODE);
+        REQUIRE(f != nullptr);
+        std::string txt(static_cast<std::size_t>(f->size()), '\0');
+        REQUIRE(f->read_file(txt.data(), 1, static_cast<std::uint32_t>(txt.size())) == 6);
+        REQUIRE(txt == "RM-409");
+    }
+    {
+        auto f = io.open_file(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_store.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(f != nullptr);
+        std::string txt(5, '\0');
+        REQUIRE(f->read_file(txt.data(), 1, 5) == 5);
+        REQUIRE(txt == "STORE");
+    }
+    {
+        auto f = io.open_file(eka2l1::guest_path{u"Z:\\resource\\data\\empty.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(f != nullptr);
+        REQUIRE(f->size() == 0);
+        char b = 0;
+        REQUIRE(f->read_file(&b, 1, 1) == 0);
+    }
+    {
+        auto f = io.open_file(eka2l1::guest_path{u"Z:\\resource\\data\\seektest.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(f != nullptr);
+        REQUIRE(f->size() == seek_pattern.size());
+        std::vector<std::uint8_t> slice(512);
+        REQUIRE(f->seek(40960, eka2l1::file_seek_mode::beg) == 40960);
+        REQUIRE(f->read_file(slice.data(), 1, 512) == 512);
+        REQUIRE(std::memcmp(slice.data(), seek_pattern.data() + 40960, 512) == 0);
+        REQUIRE(f->seek(-128, eka2l1::file_seek_mode::end) == seek_pattern.size() - 128);
+        std::vector<std::uint8_t> tail(128);
+        REQUIRE(f->read_file(tail.data(), 1, 128) == 128);
+        REQUIRE(std::memcmp(tail.data(), seek_pattern.data() + seek_pattern.size() - 128, 128) == 0);
+    }
+    {
+        auto bad = io.open_file(eka2l1::guest_path{u"Z:\\resource\\data\\badcrc.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(bad != nullptr);
+        std::uint8_t buf[6]{};
+        REQUIRE(bad->read_file(buf, 1, 6) == 0);
+    }
+
+    // 3. Merged directory listing (ROFS + ROM) and UID filtering on DEFLATE ZIP entries
+    {
+        auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\"}, {}, io_attrib_include_file);
+        REQUIRE(dir != nullptr);
+        std::set<std::string> names;
+        while (auto e = dir->get_next_entry()) {
+            names.insert(e->name.utf8());
+        }
+        REQUIRE(names == std::set<std::string>{ "rofs_store.bin", "rofs_typed.dll", "rofs_wrong_uid.dll", "rom_only.dll" });
+    }
+    {
+        auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\"},
+            { 0x10000079, 0x1000008D, 0x20002222 }, io_attrib_include_file | io_attrib_allow_uid);
+        REQUIRE(dir != nullptr);
+        std::vector<std::string> matched;
+        while (auto e = dir->get_next_entry()) {
+            matched.push_back(e->name.utf8());
+        }
+        REQUIRE(matched == std::vector<std::string>{ "rofs_typed.dll" });
+    }
+    {
+        auto root_dir = io.open_dir(eka2l1::guest_path{u"Z:\\"}, {}, io_attrib_include_file | io_attrib_include_dir);
+        REQUIRE(root_dir != nullptr);
+        std::set<std::string> names;
+        while (auto e = root_dir->get_next_entry()) {
+            names.insert(e->name.utf8());
+        }
+        REQUIRE(names.count("resource") == 1);
+        REQUIRE(names.count("sys") == 1);
+        REQUIRE(names.count("romonly") == 1);
+        REQUIRE(names.count("rootfile.txt") == 1);
+    }
+
+    // 4. get_raw_path materializes DEFLATE entry to physical overlay cleanly
+    {
+        const auto raw_p = io.get_raw_path(eka2l1::guest_path{u"Z:\\resource\\versions\\sw.txt"});
+        REQUIRE(raw_p.has_value());
+        REQUIRE(eka2l1::common::exists(*raw_p));
+        std::ifstream ifs(raw_p->utf8(), std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "RM-409");
+    }
+
+#if !EKA2L1_PLATFORM(WIN32)
+    ::chmod(zip_path.c_str(), 0644);
+#endif
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+}
+
+TEST_CASE("rom_loader_transparent_gzip_and_path_pointer", "vfs") {
+    const std::string root = "vfs_gzip_rom_test";
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+    eka2l1::common::create_directories(eka2l1::host_path{root});
+
+    const auto rom_img = build_synthetic_rom_image({
+        { "sys/bin/euser.dll", { 0x45, 0x50, 0x4F, 0x43, 1, 2, 3, 4 } },
+        { "resource/test.dat", { 0xDE, 0xAD, 0xBE, 0xEF } },
+    });
+    const auto rom_gz = gzip_compress(rom_img);
+
+    const std::string raw_path = eka2l1::add_path(root, "raw.rom");
+    const std::string gz_path = eka2l1::add_path(root, "compressed.rom");
+    const std::string ptr_base = eka2l1::add_path(root, "SYM.ROM");
+    const std::string corrupt_path = eka2l1::add_path(root, "corrupt.rom");
+
+    {
+        std::ofstream f(raw_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(rom_img.data()), static_cast<std::streamsize>(rom_img.size()));
+    }
+    {
+        std::ofstream f(gz_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(rom_gz.data()), static_cast<std::streamsize>(rom_gz.size()));
+    }
+    {
+        std::ofstream f(ptr_base + ".path", std::ios::binary);
+        f << gz_path << "\n";
+    }
+    {
+        std::ofstream f(corrupt_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(rom_gz.data()), static_cast<std::streamsize>(rom_gz.size() / 2));
+    }
+
+    REQUIRE_FALSE(eka2l1::loader::is_gzip_file(eka2l1::host_path{raw_path}));
+    REQUIRE(eka2l1::loader::is_gzip_file(eka2l1::host_path{gz_path}));
+    REQUIRE(eka2l1::loader::is_gzip_file(eka2l1::host_path{ptr_base}));
+    REQUIRE(eka2l1::loader::resolve_rom_source_path(eka2l1::host_path{ptr_base}) == eka2l1::host_path{gz_path});
+
+    void *buf = nullptr;
+    std::size_t sz = 0;
+    std::size_t cap = 0;
+    REQUIRE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{ptr_base}, buf, sz, cap));
+    REQUIRE(sz == rom_img.size());
+    REQUIRE(std::memcmp(buf, rom_img.data(), sz) == 0);
+
+    eka2l1::common::ro_buf_stream bstream(static_cast<std::uint8_t *>(buf), sz);
+    auto parsed = eka2l1::loader::load_rom(&bstream);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\euser.dll"}).has_value());
+    eka2l1::common::unmap_memory(buf, cap);
+
+    // Raw ROM via load_rom_file_to_memory
+    REQUIRE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{raw_path}, buf, sz, cap));
+    REQUIRE(sz == rom_img.size());
+    REQUIRE(std::memcmp(buf, rom_img.data(), sz) == 0);
+    eka2l1::common::unmap_memory(buf, cap);
+
+    // Truncated gzip ROM must fail cleanly
+    REQUIRE_FALSE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{corrupt_path}, buf, sz, cap));
+    REQUIRE(buf == nullptr);
 
     eka2l1::common::delete_folder(eka2l1::host_path{root});
 }

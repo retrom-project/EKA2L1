@@ -238,6 +238,24 @@ namespace eka2l1 {
         std::optional<rom> load_rom(common::ro_stream *stream);
 
         /**
+         * @brief Resolve a resident ROM path, following a sibling `<path>.path` pointer file if present.
+         */
+        host_path resolve_rom_source_path(const host_path &path);
+
+        /**
+         * @brief Check whether a file begins with gzip magic bytes (0x1F 0x8B).
+         */
+        bool is_gzip_file(const host_path &path);
+
+        /**
+         * @brief Load a raw or gzip-compressed ROM file into a single page-aligned memory buffer.
+         *
+         * Allocates via common::map_memory() and uses 256 KiB reads for fast WasmFS ContentFile
+         * streaming. Caller owns out_buf and must release it with common::unmap_memory(out_buf, out_cap).
+         */
+        bool load_rom_file_to_memory(const host_path &path, void *&out_buf, std::size_t &out_size, std::size_t &out_cap);
+
+        /**
          * @brief Defragment any pages of ROM that's compressed or just unzip the ROM overall
          * 
          * For EKA1 ROM, when detected, nothing will happen. That's the whole exception.

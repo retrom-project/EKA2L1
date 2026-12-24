@@ -31,6 +31,7 @@
 #include <common/path.h>
 #include <common/platform.h>
 #include <common/random.h>
+#include <common/virtualmem.h>
 
 #include <disasm/disasm.h>
 
@@ -488,7 +489,8 @@ namespace eka2l1 {
                         // no SYM.ROM and deletes an otherwise valid dump below.
                         const host_path rom_directory(eka2l1::add_path(storage_path, eka2l1::add_path("roms", common::lowercase_string(firm_name) + "\\")));
                         const host_path rom_file(eka2l1::add_path(rom_directory, "SYM.ROM"));
-                        if (!common::exists(rom_file)) {
+                        const host_path rom_pointer(rom_file.utf8() + ".path");
+                        if (!common::exists(rom_file) && !common::exists(rom_pointer)) {
                             LOG_ERROR(SYSTEM, "Removing broken device: {} ({})", model, firm_name);
                             eka2l1::common::delete_folder(rom_directory);
                             eka2l1::common::delete_folder(full_entry_path);
@@ -1168,10 +1170,55 @@ namespace eka2l1 {
     }
 
     bool system_impl::load_rom(const host_path &path) {
-        symfile f = eka2l1::physical_file_proxy(path, READ_MODE | BIN_MODE);
+        const host_path actual_path = loader::resolve_rom_source_path(path);
+        const bool via_pointer = (actual_path != path);
+        const bool is_gzip = loader::is_gzip_file(actual_path);
+
+#if EKA2L1_PLATFORM(WEB)
+        const bool use_buffer_loader = true;
+#else
+        const bool use_buffer_loader = via_pointer || is_gzip;
+#endif
+
+        if (use_buffer_loader) {
+            void *rom_buf = nullptr;
+            std::size_t rom_size = 0;
+            std::size_t rom_cap = 0;
+            if (!loader::load_rom_file_to_memory(actual_path, rom_buf, rom_size, rom_cap)) {
+                LOG_ERROR(SYSTEM, "ROM file failed to load into memory: {}", actual_path);
+                return false;
+            }
+
+            common::ro_buf_stream rom_bstream(static_cast<std::uint8_t *>(rom_buf), rom_size);
+            std::optional<loader::rom> romf_res = loader::load_rom(
+                reinterpret_cast<common::ro_stream *>(&rom_bstream));
+            if (!romf_res) {
+                common::unmap_memory(rom_buf, rom_cap);
+                return false;
+            }
+
+            romf_ = std::move(*romf_res);
+
+            if (!rom_fs_id_.has_value()) {
+                auto current_device = dvcmngr_->get_current();
+                if (!current_device) {
+                    common::unmap_memory(rom_buf, rom_cap);
+                    return false;
+                }
+
+                file_system_inst rom_fs = create_rom_filesystem(&romf_, mem_.get(),
+                    get_symbian_version_use(), current_device->firmware_code);
+
+                rom_fs_id_ = io_->add_filesystem(rom_fs);
+            }
+
+            return kern_->map_rom_buffer(romf_.header.rom_base, rom_buf, rom_size, rom_cap);
+        }
+
+        symfile f = eka2l1::physical_file_proxy(actual_path, READ_MODE | BIN_MODE);
 
         if (!f || !f->valid()) {
-            LOG_ERROR(SYSTEM, "ROM file not present: {}", path);
+            LOG_ERROR(SYSTEM, "ROM file not present: {}", actual_path);
             return false;
         }
 
@@ -1200,7 +1247,7 @@ namespace eka2l1 {
             rom_fs_id_ = io_->add_filesystem(rom_fs);
         }
 
-        bool res1 = kern_->map_rom(romf_.header.rom_base, path);
+        bool res1 = kern_->map_rom(romf_.header.rom_base, actual_path);
 
         if (!res1) {
             return false;

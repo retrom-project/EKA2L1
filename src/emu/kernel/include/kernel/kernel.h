@@ -567,6 +567,8 @@ namespace eka2l1 {
         codeseg_ptr pull_codeseg_by_ep(const address ep);
 
         bool map_rom(const mem::vm_address addr, const host_path &path);
+        bool map_rom_buffer(const mem::vm_address addr, void *mapped_buf, const std::size_t rom_size,
+            const std::size_t mapped_capacity);
         void unmap_rom();
 
         bool is_address_in_rom(const address addr) const;

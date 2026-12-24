@@ -41,10 +41,14 @@ add_custom_target(eka2l1-web-assets
 
 add_executable(eka2l1-web
     session.h
+    content_fs.cpp
     dialogs.cpp
     main.cpp)
 
 add_dependencies(eka2l1-web eka2l1-web-assets)
+
+target_include_directories(eka2l1-web SYSTEM PRIVATE
+    "${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs")
 
 target_include_directories(eka2l1-web PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"

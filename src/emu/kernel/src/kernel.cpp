@@ -1570,6 +1570,61 @@ namespace eka2l1 {
         return true;
     }
 
+    bool kernel_system::map_rom_buffer(const mem::vm_address addr, void *mapped_buf, const std::size_t rom_size,
+        const std::size_t mapped_capacity) {
+        if (!mapped_buf || rom_size == 0 || mapped_capacity < rom_size) {
+            if (mapped_buf && mapped_capacity > 0) {
+                common::unmap_memory(mapped_buf, mapped_capacity);
+            }
+            return false;
+        }
+
+        mem::vm_address chunk_base = addr;
+        std::size_t rebase_offset = 0;
+
+        if (mem_->get_model_type() == mem::mem_model_type::multiple) {
+            chunk_base = addr & ~mem_->get_control()->chunk_mask_;
+            rebase_offset = addr - chunk_base;
+        }
+
+        if (rebase_offset == 0) {
+            rom_map_ = mapped_buf;
+            rom_map_size_ = mapped_capacity;
+        } else {
+            LOG_INFO(KERNEL, "ROM base 0x{:X} is not chunk-aligned, mapping the ROM at offset 0x{:X} of a chunk at 0x{:X}",
+                addr, rebase_offset, chunk_base);
+
+            rom_map_size_ = rebase_offset + rom_size;
+            rom_map_ = common::map_memory(rom_map_size_);
+
+            if (!rom_map_ || !common::commit(rom_map_, rom_map_size_, prot_read_write)) {
+                common::unmap_memory(mapped_buf, mapped_capacity);
+                unmap_rom();
+                return false;
+            }
+
+            std::memcpy(reinterpret_cast<std::uint8_t *>(rom_map_) + rebase_offset, mapped_buf, rom_size);
+            common::unmap_memory(mapped_buf, mapped_capacity);
+        }
+
+        LOG_TRACE(KERNEL, "Rom buffer mapped to address: 0x{:x}", reinterpret_cast<std::uint64_t>(rom_map_));
+
+        const std::size_t chunk_size = rebase_offset + rom_size;
+
+        kernel::chunk *rom_chunk = create<kernel::chunk>(mem_, nullptr, "ROM", 0,
+            static_cast<address>(chunk_size), chunk_size, prot_read_write_exec, kernel::chunk_type::normal,
+            kernel::chunk_access::rom, kernel::chunk_attrib::none, 0x00, false, chunk_base, rom_map_);
+
+        if (!rom_chunk) {
+            LOG_ERROR(KERNEL, "Can't create ROM chunk!");
+
+            unmap_rom();
+            return false;
+        }
+
+        return true;
+    }
+
     void kernel_system::unmap_rom() {
         if (rom_map_) {
             if (rom_map_size_) {
