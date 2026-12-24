@@ -145,16 +145,22 @@ namespace eka2l1::drivers::ui {
 
 extern "C" {
     EMSCRIPTEN_KEEPALIVE void eka2l1_web_dialog_reply_text(std::uint32_t id, const char *text) {
-        auto &st = eka2l1::web::dialogs();
-        std::lock_guard<std::mutex> lock(st.mutex);
-        st.replies.push_back({ false, id, text ? text : "", 0 });
-        st.has_pending_replies.store(true, std::memory_order_release);
+        {
+            auto &st = eka2l1::web::dialogs();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.replies.push_back({ false, id, text ? text : "", 0 });
+            st.has_pending_replies.store(true, std::memory_order_release);
+        }
+        eka2l1::web::wake_os_worker();
     }
 
     EMSCRIPTEN_KEEPALIVE void eka2l1_web_dialog_reply_button(std::uint32_t id, int button) {
-        auto &st = eka2l1::web::dialogs();
-        std::lock_guard<std::mutex> lock(st.mutex);
-        st.replies.push_back({ true, id, {}, button });
-        st.has_pending_replies.store(true, std::memory_order_release);
+        {
+            auto &st = eka2l1::web::dialogs();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.replies.push_back({ true, id, {}, button });
+            st.has_pending_replies.store(true, std::memory_order_release);
+        }
+        eka2l1::web::wake_os_worker();
     }
 }

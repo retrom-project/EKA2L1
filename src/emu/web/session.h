@@ -76,6 +76,7 @@ namespace eka2l1::web {
     struct session {
         config::state conf;
         std::unique_ptr<config::app_settings> settings;
+        std::mutex sys_mutex;
         std::unique_ptr<eka2l1::system> sys;
         window_server *winserv = nullptr;
 
@@ -138,5 +139,6 @@ namespace eka2l1::web {
     void emit_command_result(std::uint32_t id, bool ok, const std::string &payload_json);
     void emit_log(const char *level, const std::string &message);
     void process_dialog_replies();
+    void wake_os_worker();
     std::string json_escape(const std::string &s);
 }

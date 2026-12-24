@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <tuple>
 #include <vector>
@@ -78,8 +79,12 @@ namespace eka2l1::web {
         }
 
         void break_core_idling(session &st) {
+            std::lock_guard<std::mutex> slock(st.sys_mutex);
             if (st.sys) {
                 if (auto *kern = st.sys->get_kernel_system()) {
+                    if (auto *cpu = kern->get_cpu()) {
+                        cpu->stop();
+                    }
                     kern->stop_cores_idling();
                 }
             }
@@ -337,7 +342,14 @@ namespace eka2l1::web {
             st.present_status[1] = 0;
             st.present_slot = 0;
 
-            st.sys.reset();
+            {
+                std::unique_ptr<eka2l1::system> old_sys;
+                {
+                    std::lock_guard<std::mutex> slock(st.sys_mutex);
+                    old_sys = std::move(st.sys);
+                }
+                old_sys.reset();
+            }
 
             st.conf.storage = host_path("/data");
             st.conf.cpu_backend = cpu_backend_name(cpu_type);
@@ -351,9 +363,13 @@ namespace eka2l1::web {
             comp.audio_ = st.audio.get();
             comp.cache_root_ = host_path("/cache");
 
-            st.sys = std::make_unique<eka2l1::system>(comp);
-            st.sys->set_cpu_executor_type(cpu_type);
-            st.sys->startup();
+            auto new_sys = std::make_unique<eka2l1::system>(comp);
+            new_sys->set_cpu_executor_type(cpu_type);
+            new_sys->startup();
+            {
+                std::lock_guard<std::mutex> slock(st.sys_mutex);
+                st.sys = std::move(new_sys);
+            }
 
             {
                 std::lock_guard<std::mutex> ilock(st.info_mutex);
@@ -929,9 +945,16 @@ namespace eka2l1::web {
                 }
             }
 
-            if (st.sys) {
-                st.sys->request_exit();
-                st.sys.reset();
+            {
+                std::unique_ptr<eka2l1::system> old_sys;
+                {
+                    std::lock_guard<std::mutex> slock(st.sys_mutex);
+                    old_sys = std::move(st.sys);
+                }
+                if (old_sys) {
+                    old_sys->request_exit();
+                    old_sys.reset();
+                }
             }
             if (st.graphics) {
                 st.graphics->abort();
@@ -1018,6 +1041,13 @@ namespace eka2l1::web {
     void emit_log(const char *level, const std::string &message) {
         emit_event("log", "{\"level\":" + json_escape(level) + ",\"message\":" + json_escape(message) + "}");
     }
+
+    void wake_os_worker() {
+        std::lock_guard<std::mutex> glock(g_lifecycle_mutex);
+        if (g_session && !g_session->stop.load(std::memory_order_acquire)) {
+            break_core_idling(*g_session);
+        }
+    }
 }
 
 extern "C" {
@@ -1025,11 +1055,18 @@ extern "C" {
         return 1;
     }
 
-    EMSCRIPTEN_KEEPALIVE int eka2l1_web_fs_write_file(const char *path, const std::uint8_t *data, std::size_t len) {
-        if (!path) {
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_fs_invalidate_dir_cache() {
+        eka2l1::common::invalidate_folded_directory_indexes();
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_fs_write_file(
+        const char *path, const std::uint8_t *data, std::size_t len, int open_flags, int mode) {
+        if (!path || (len > 0 && !data)) {
             return -EINVAL;
         }
-        const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        const int flags = (open_flags >= 0) ? open_flags : (O_WRONLY | O_CREAT | O_TRUNC);
+        const mode_t perm = (mode > 0) ? static_cast<mode_t>(mode) : static_cast<mode_t>(0666);
+        const int fd = ::open(path, flags, perm);
         if (fd < 0) {
             return -errno;
         }
@@ -1086,7 +1123,33 @@ extern "C" {
         std::size_t total = 0;
         for (;;) {
             if (total == cap) {
-                const std::size_t next_cap = cap ? (cap * 2) : 4096;
+                // Probe into a small stack buffer before growing the heap allocation so
+                // exact-size reads and 0-byte files never double/allocate on EOF.
+                std::uint8_t probe[256];
+                const ssize_t pn = ::read(fd, probe, sizeof(probe));
+                if (pn < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    const int err = errno;
+                    std::free(buf);
+                    ::close(fd);
+                    return -err;
+                }
+                if (pn == 0) {
+                    break;
+                }
+                const std::size_t got = static_cast<std::size_t>(pn);
+                std::size_t next_cap = cap ? cap : 4096;
+                if (next_cap <= std::numeric_limits<std::size_t>::max() / 2) {
+                    next_cap = std::max(next_cap * 2, total + got);
+                } else if (total <= std::numeric_limits<std::size_t>::max() - got) {
+                    next_cap = total + got;
+                } else {
+                    std::free(buf);
+                    ::close(fd);
+                    return -ENOMEM;
+                }
                 auto *grown = static_cast<std::uint8_t *>(std::realloc(buf, next_cap));
                 if (!grown) {
                     std::free(buf);
@@ -1095,6 +1158,9 @@ extern "C" {
                 }
                 buf = grown;
                 cap = next_cap;
+                std::memcpy(buf + total, probe, got);
+                total += got;
+                continue;
             }
             const ssize_t n = ::read(fd, buf + total, cap - total);
             if (n < 0) {
