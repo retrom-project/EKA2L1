@@ -54,6 +54,8 @@ namespace eka2l1 {
         bool uid_cached = false;              // true when ZIP CD extra field 0x5953 ('SY') recorded CheckedUid status
         bool has_valid_uid = false;           // valid Symbian CheckedUid triple when uid_cached == true
         std::array<std::uint32_t, 3> cached_uids{};
+        bool sid_cached = false;              // true when ZIP CD extra field 0x5953 ('SY') recorded E32Image SID
+        std::uint32_t cached_sid = 0;         // E32Image V-header secure_id (0 if not a V-format E32Image)
     };
 
     class rpkg_archive {

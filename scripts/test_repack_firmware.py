@@ -134,6 +134,7 @@ def build_bytepair_e32img(code: bytes, rest: bytes) -> bytes:
     struct.pack_into("<I", header, 48, len(code))
     struct.pack_into("<I", header, 100, code_offset)
     struct.pack_into("<I", header, 124, len(code) + len(rest))
+    struct.pack_into("<I", header, 128, 0x20009999)  # V-format secure_id (distinct from uid3)
     return bytes(header) + bp_section(code) + (bp_section(rest) if rest else b"")
 
 
@@ -164,6 +165,7 @@ class RepackFirmwareTest(unittest.TestCase):
             ("Z:\\resource\\Fonts\\HeiseiGothS60.ttf", valid_ttf),
             ("Z:\\resource\\versions\\sw.txt", b"V 1.0\\nRM-409\\nNokia"),
             ("Z:\\private\\10202be9\\101f8765.cre", b"CRE_DATA" * 30),
+            ("Z:\\system\\install\\NokiaStub.sis", b"STUB_SIS" * 20),
         ])
 
         with tempfile.TemporaryDirectory() as td:
@@ -198,9 +200,10 @@ class RepackFirmwareTest(unittest.TestCase):
                 self.assertIn("data/videos/demo.mp4", names)
                 self.assertIn("System/data/sis/NokiaEmail.sisx", names)
                 # Boot locality order:
-                # Tier 0 metadata < Tier 1 cenrep < Tier 1 apps/*.r01 < Tier 2 fonts < Tier 3 apps/*.mif < Tier 4 sys/bin < Tier 6 cold OEM sisx/videos
+                # Tier 0 metadata < Tier 1 cenrep/stub-sis < Tier 1 apps/*.r01 < Tier 2 fonts < Tier 3 apps/*.mif < Tier 4 sys/bin < Tier 6 cold OEM sisx/videos
                 self.assertLess(names.index("resource/versions/sw.txt"), names.index("private/10202be9/101f8765.cre"))
-                self.assertLess(names.index("private/10202be9/101f8765.cre"), names.index("resource/apps/Calendar_loc.r01"))
+                self.assertLess(names.index("private/10202be9/101f8765.cre"), names.index("system/install/NokiaStub.sis"))
+                self.assertLess(names.index("system/install/NokiaStub.sis"), names.index("resource/apps/Calendar_loc.r01"))
                 self.assertLess(names.index("resource/apps/Calendar_loc.r01"), names.index("resource/Fonts/HeiseiGothS60.ttf"))
                 self.assertLess(names.index("resource/Fonts/HeiseiGothS60.ttf"), names.index("resource/apps/Calendar.mif"))
                 self.assertLess(names.index("resource/apps/Calendar.mif"), names.index("sys/bin/override.dll"))
@@ -238,7 +241,18 @@ class RepackFirmwareTest(unittest.TestCase):
         self.assertEqual(unwrapped[160:], code + rest)
         self.assertEqual(
             rf.symbian_checked_uid_extra(unwrapped),
-            struct.pack("<HHIII", 0x5953, 12, 0x10000079, 0x1000008D, 0x20001234),
+            struct.pack("<HHIIII", 0x5953, 16, 0x10000079, 0x1000008D, 0x20001234, 0x20009999),
+        )
+        non_e32_uid = struct.pack(
+            "<IIII",
+            0x101F4A6B,
+            0x10003A3F,
+            0x20005555,
+            rf._checked_uid_crc(0x101F4A6B, 0x10003A3F, 0x20005555),
+        ) + b"NOT_EPOC_RESOURCE"
+        self.assertEqual(
+            rf.symbian_checked_uid_extra(non_e32_uid),
+            struct.pack("<HHIIII", 0x5953, 16, 0x101F4A6B, 0x10003A3F, 0x20005555, 0),
         )
         self.assertEqual(
             rf.symbian_checked_uid_extra(b"plain text without uid"),

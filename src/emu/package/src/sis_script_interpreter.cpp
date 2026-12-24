@@ -419,6 +419,12 @@ namespace eka2l1 {
         // not on the drive yet. For an app this is its UID3, which is what lets a
         // package be traced back to the app it installs.
         static epoc::uid read_executable_sid(io_system *io, const guest_path &target) {
+            if (const auto info = io->get_entry_info(target)) {
+                if (info->has_cached_sid) {
+                    return info->cached_sid;
+                }
+            }
+
             symfile exe_file = io->open_file(eka2l1::guest_path{target}, READ_MODE | BIN_MODE);
             if (!exe_file) {
                 return 0;

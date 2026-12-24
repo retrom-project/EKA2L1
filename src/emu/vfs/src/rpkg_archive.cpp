@@ -514,10 +514,12 @@ namespace eka2l1 {
                 return false;
             }
 
-            // Parse ZIP64 (0x0001) and Symbian CheckedUid cache (0x5953 'SY') extra fields.
+            // Parse ZIP64 (0x0001) and Symbian CheckedUid/SID cache (0x5953 'SY') extra fields.
             bool uid_cached = false;
             bool has_valid_uid = false;
             std::array<std::uint32_t, 3> cached_uids{};
+            bool sid_cached = false;
+            std::uint32_t cached_sid = 0;
             if (extra_len >= 4) {
                 const std::uint8_t *ex = ch + 46 + name_len;
                 std::size_t epos = 0;
@@ -543,7 +545,15 @@ namespace eka2l1 {
                             off += 8;
                         }
                     } else if (tag == 0x5953) {
-                        if (dsz == 12) {
+                        if (dsz == 16) {
+                            uid_cached = true;
+                            has_valid_uid = true;
+                            cached_uids[0] = read_u32_le(ex + epos);
+                            cached_uids[1] = read_u32_le(ex + epos + 4);
+                            cached_uids[2] = read_u32_le(ex + epos + 8);
+                            sid_cached = true;
+                            cached_sid = read_u32_le(ex + epos + 12);
+                        } else if (dsz == 12) {
                             uid_cached = true;
                             has_valid_uid = true;
                             cached_uids[0] = read_u32_le(ex + epos);
@@ -552,6 +562,8 @@ namespace eka2l1 {
                         } else if (dsz == 0) {
                             uid_cached = true;
                             has_valid_uid = false;
+                            sid_cached = true;
+                            cached_sid = 0;
                         }
                     }
                     epos += dsz;
@@ -598,6 +610,8 @@ namespace eka2l1 {
             tmpl.uid_cached = uid_cached;
             tmpl.has_valid_uid = has_valid_uid;
             tmpl.cached_uids = cached_uids;
+            tmpl.sid_cached = sid_cached;
+            tmpl.cached_sid = cached_sid;
             register_entry(rel_orig, is_dir_entry, tmpl, dir_child_idx);
         }
 

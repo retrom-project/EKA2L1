@@ -219,6 +219,8 @@ namespace eka2l1 {
 
         bool has_cached_uids = false;
         std::array<std::uint32_t, 3> cached_uids{};
+        bool has_cached_sid = false;
+        std::uint32_t cached_sid = 0;
     };
 
     struct directory : public io_component {

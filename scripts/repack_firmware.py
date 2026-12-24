@@ -498,8 +498,8 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     if is_install_metadata_entry(p):
         return (0, 0, p)
 
-    # Tier 1: core Symbian server boot registries, applist localization resources,
-    # starter scripts, plugins, and framework resources/DLLs.
+    # Tier 1: core Symbian server boot registries, stub SIS descriptors, applist
+    # localization resources, starter scripts, plugins, and framework resources/DLLs.
     if p.startswith((
         "private/10202be9/",
         "private/10205054/",
@@ -508,6 +508,7 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
         "private/10003b20/",
         "private/10207114/",
         "sys/hash/",
+        "system/install/",
     )) or p.startswith(_CORE_RESOURCE_PREFIXES):
         return (1, 0, p)
 
@@ -569,15 +570,27 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
 
 
 def symbian_checked_uid_extra(data: bytes) -> bytes:
-    """Build standard PKZIP extra field 0x5953 ('SY') caching Symbian CheckedUid.
+    """Build standard PKZIP extra field 0x5953 ('SY') caching Symbian CheckedUid and E32Image SID.
 
-    Allows EKA2L1 rpkg_directory::get_next_entry() to perform UID-filtered directory
-    scans directly from the ZIP Central Directory without fetching entry payload blocks.
+    Format:
+      - dsz == 0:  entry has no valid Symbian CheckedUid (so E32Image SID is also 0).
+      - dsz == 16: entry has valid Symbian CheckedUid (u1, u2, u3) + E32Image V-header
+                   secure_id (0 when not a V-format E32Image).
+
+    Allows EKA2L1 rpkg_directory::get_next_entry(), EFSRV entry_info, and
+    sis_script_interpreter::read_executable_sid() to resolve UIDs and SIDs directly
+    from the ZIP Central Directory without fetching entry payload blocks.
     """
     if len(data) >= 16:
         u1, u2, u3, declared_crc = struct.unpack_from("<IIII", data, 0)
         if _checked_uid_crc(u1, u2, u3) == declared_crc:
-            return struct.pack("<HHIII", 0x5953, 12, u1, u2, u3)
+            sid = 0
+            if len(data) >= 132 and data[16:20] == E32IMG_SIGNATURE:
+                (flags,) = struct.unpack_from("<I", data, 44)
+                header_format = (flags >> 24) & 0xF
+                if header_format == 2:
+                    (sid,) = struct.unpack_from("<I", data, 128)
+            return struct.pack("<HHIIII", 0x5953, 16, u1, u2, u3, sid)
     return struct.pack("<HH", 0x5953, 0)
 
 

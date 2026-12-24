@@ -423,10 +423,17 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
 
     std::vector<std::uint8_t> cached_uid_extra;
     append_u16(cached_uid_extra, 0x5953);
-    append_u16(cached_uid_extra, 12);
+    append_u16(cached_uid_extra, 16);
     append_u32(cached_uid_extra, 0x10000079);
     append_u32(cached_uid_extra, 0x1000008D);
     append_u32(cached_uid_extra, 0x20003333);
+    append_u32(cached_uid_extra, 0x20007777); // cached E32Image V-header secure_id != uid3
+    std::vector<std::uint8_t> cached_uid_v1_extra;
+    append_u16(cached_uid_v1_extra, 0x5953);
+    append_u16(cached_uid_v1_extra, 12);
+    append_u32(cached_uid_v1_extra, 0x10000079);
+    append_u32(cached_uid_v1_extra, 0x1000008D);
+    append_u32(cached_uid_v1_extra, 0x20004444);
     std::vector<std::uint8_t> no_uid_extra;
     append_u16(no_uid_extra, 0x5953);
     append_u16(no_uid_extra, 0);
@@ -435,6 +442,7 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         { "resource/versions/sw.txt", { 'R', 'M', '-', '4', '0', '9' }, true, false, {} },
         { "sys/bin/rofs_typed.dll", rofs_deflate_uid, true, false, {} },
         { "sys/bin/rofs_cached_uid.dll", { 0, 1, 2, 3 }, true, true, cached_uid_extra }, // corrupt CRC proves CD cache avoids payload read
+        { "sys/bin/rofs_cached_uid12.dll", { 4, 5, 6, 7 }, true, true, cached_uid_v1_extra },
         { "sys/bin/rofs_wrong_uid.dll", rofs_other_uid, true, false, no_uid_extra },
         { "sys/bin/rofs_store.bin", { 'S', 'T', 'O', 'R', 'E' }, false, false, {} },
         { "resource/data/empty.bin", {}, true, false, {} },
@@ -533,7 +541,7 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         while (auto e = dir->get_next_entry()) {
             names.insert(e->name.utf8());
         }
-        REQUIRE(names == std::set<std::string>{ "rofs_cached_uid.dll", "rofs_store.bin", "rofs_typed.dll", "rofs_wrong_uid.dll", "rom_only.dll" });
+        REQUIRE(names == std::set<std::string>{ "rofs_cached_uid.dll", "rofs_cached_uid12.dll", "rofs_store.bin", "rofs_typed.dll", "rofs_wrong_uid.dll", "rom_only.dll" });
     }
     {
         auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\"},
@@ -596,13 +604,16 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         REQUIRE_FALSE(eka2l1::common::exists(eka2l1::host_path{eka2l1::add_path(zroot, "rm-409/SYS")}));
     }
 
-    // 5. entry_info propagates Central Directory 0x5953 cached UIDs so EFSRV build_symbian_entry
-    // avoids opening/inflating ROFS entries (proven via corrupt-CRC entry rofs_cached_uid.dll).
+    // 5. entry_info propagates Central Directory 0x5953 cached UIDs and E32Image SID so EFSRV
+    // build_symbian_entry and sis_script_interpreter::read_executable_sid avoid inflating ROFS
+    // entries (proven via corrupt-CRC entry rofs_cached_uid.dll).
     {
         auto cached_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_cached_uid.dll"});
         REQUIRE(cached_info.has_value());
         REQUIRE(cached_info->has_cached_uids);
         REQUIRE(cached_info->cached_uids == std::array<std::uint32_t, 3>{ 0x10000079U, 0x1000008DU, 0x20003333U });
+        REQUIRE(cached_info->has_cached_sid);
+        REQUIRE(cached_info->cached_sid == 0x20007777U);
 
         eka2l1::epoc::fs::entry sym_entry{};
         eka2l1::epoc::fs::build_symbian_entry_from_emulator_entry(&io, *cached_info, sym_entry);
@@ -610,10 +621,19 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         REQUIRE(sym_entry.uid2 == 0x1000008DU);
         REQUIRE(sym_entry.uid3 == 0x20003333U);
 
+        // 12-byte 0x5953 caches UIDs but leaves has_cached_sid == false
+        auto cached12_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_cached_uid12.dll"});
+        REQUIRE(cached12_info.has_value());
+        REQUIRE(cached12_info->has_cached_uids);
+        REQUIRE(cached12_info->cached_uids == std::array<std::uint32_t, 3>{ 0x10000079U, 0x1000008DU, 0x20004444U });
+        REQUIRE_FALSE(cached12_info->has_cached_sid);
+
         auto no_uid_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_wrong_uid.dll"});
         REQUIRE(no_uid_info.has_value());
         REQUIRE(no_uid_info->has_cached_uids);
         REQUIRE(no_uid_info->cached_uids == std::array<std::uint32_t, 3>{ 0U, 0U, 0U });
+        REQUIRE(no_uid_info->has_cached_sid);
+        REQUIRE(no_uid_info->cached_sid == 0U);
         eka2l1::epoc::fs::entry sym_no_uid{};
         eka2l1::epoc::fs::build_symbian_entry_from_emulator_entry(&io, *no_uid_info, sym_no_uid);
         REQUIRE(sym_no_uid.uid1 == 0U);

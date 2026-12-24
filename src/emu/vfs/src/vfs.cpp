@@ -1950,6 +1950,10 @@ namespace eka2l1 {
                         info.has_cached_uids = true;
                         info.cached_uids = rec->has_valid_uid ? rec->cached_uids : std::array<std::uint32_t, 3>{ 0, 0, 0 };
                     }
+                    if (!rec->is_dir && rec->sid_cached) {
+                        info.has_cached_sid = true;
+                        info.cached_sid = rec->cached_sid;
+                    }
                     return info;
                 }
             }
