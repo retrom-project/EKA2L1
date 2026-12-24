@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/repack_firmware.py."""
+
+import gzip
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import repack_firmware as rf
+
+
+def build_synthetic_rom(files: dict[str, bytes], rom_base: int = 0x80000000) -> bytes:
+    """Build a minimal valid EKA2 Symbian ROM image with a nested directory tree."""
+    tree: dict = {}
+    for rel, payload in files.items():
+        parts = rel.split("/")
+        cur = tree
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = payload
+
+    buf = bytearray(512)  # 512-byte ROM header placeholder
+    file_addrs: dict[str, int] = {}
+
+    def write_payloads(node: dict, prefix: str = "") -> None:
+        for name, val in sorted(node.items()):
+            rel = f"{prefix}/{name}" if prefix else name
+            if isinstance(val, dict):
+                write_payloads(val, rel)
+            else:
+                while len(buf) % 4:
+                    buf.append(0)
+                file_addrs[rel] = rom_base + len(buf)
+                buf.extend(val)
+
+    write_payloads(tree)
+
+    def write_dir(node: dict, prefix: str = "") -> int:
+        subdir_addrs: dict[str, int] = {}
+        for name, val in sorted(node.items()):
+            if isinstance(val, dict):
+                rel = f"{prefix}/{name}" if prefix else name
+                subdir_addrs[name] = write_dir(val, rel)
+
+        while len(buf) % 4:
+            buf.append(0)
+        dir_off = len(buf)
+        entries_blob = bytearray()
+        for name, val in sorted(node.items()):
+            rel = f"{prefix}/{name}" if prefix else name
+            name_u16 = name.encode("utf-16le")
+            if isinstance(val, dict):
+                entries_blob.extend(struct.pack("<IIBB", 0, subdir_addrs[name], 0x10, len(name)))
+            else:
+                entries_blob.extend(struct.pack("<IIBB", len(val), file_addrs[rel], 0x01, len(name)))
+            entries_blob.extend(name_u16)
+            if (4 + len(entries_blob)) % 4 != 0:
+                entries_blob.extend(b"\x00\x00")
+        dir_size = 4 + len(entries_blob)
+        buf.extend(struct.pack("<I", dir_size))
+        buf.extend(entries_blob)
+        return rom_base + dir_off
+
+    root_dir_addr = write_dir(tree)
+    while len(buf) % 4:
+        buf.append(0)
+    rdl_addr = rom_base + len(buf)
+    buf.extend(struct.pack("<III", 1, 0, root_dir_addr))
+
+    struct.pack_into("<III", buf, 140, rom_base, len(buf), rdl_addr)
+    return bytes(buf)
+
+
+def build_synthetic_rpkg(entries: list[tuple[str, bytes]]) -> bytes:
+    out = bytearray()
+    out.extend(struct.pack("<4I", ord("R"), ord("P"), ord("K"), ord("2")))
+    out.extend(struct.pack("<BBHI", 1, 0, 0, len(entries)))
+    out.extend(struct.pack("<II", 32, 0x2000DA5A))
+    for path, data in entries:
+        u16 = path.encode("utf-16le")
+        out.extend(struct.pack("<QQQ", 0, 0, len(path)))
+        out.extend(u16)
+        out.extend(struct.pack("<Q", len(data)))
+        out.extend(data)
+    return bytes(out)
+
+
+def build_sfnt_font(num_glyphs: int, num_hmetrics: int, index_to_loc_fmt: int, loca_len: int, hmtx_len: int) -> bytes:
+    head = bytearray(54)
+    struct.pack_into(">h", head, 50, index_to_loc_fmt)
+    maxp = bytearray(6)
+    struct.pack_into(">H", maxp, 4, num_glyphs)
+    hhea = bytearray(36)
+    struct.pack_into(">H", hhea, 34, num_hmetrics)
+    tables = [
+        (b"glyf", b"\x00" * 16),
+        (b"head", bytes(head)),
+        (b"hhea", bytes(hhea)),
+        (b"hmtx", b"\x00" * hmtx_len),
+        (b"loca", b"\x00" * loca_len),
+        (b"maxp", bytes(maxp)),
+    ]
+    out = bytearray(struct.pack(">4sHHHH", b"\x00\x01\x00\x00", len(tables), 0, 0, 0))
+    data_off = 12 + len(tables) * 16
+    body = bytearray()
+    for tag, payload in tables:
+        out.extend(struct.pack(">4sIII", tag, 0, data_off + len(body), len(payload)))
+        body.extend(payload)
+    out.extend(body)
+    return bytes(out)
+
+
+def build_bytepair_e32img(code: bytes, rest: bytes) -> bytes:
+    # Build an uncompressed BytePair stream (0 pairs per page) inside a valid V-format E32Image.
+    def bp_section(payload: bytes) -> bytes:
+        pages = [payload[i : i + 4096] for i in range(0, len(payload), 4096)] or [b""]
+        encoded_pages = [b"\x00" + p for p in pages]
+        header = struct.pack("<IIH", sum(len(x) for x in encoded_pages), len(payload), len(encoded_pages))
+        sizes = b"".join(struct.pack("<H", len(x)) for x in encoded_pages)
+        return header + sizes + b"".join(encoded_pages)
+
+    code_offset = 160
+    header = bytearray(code_offset)
+    u1, u2, u3 = 0x10000079, 0x1000008D, 0x20001234
+    check = rf._checked_uid_crc(u1, u2, u3)
+    struct.pack_into("<IIII", header, 0, u1, u2, u3, check)
+    header[16:20] = b"EPOC"
+    struct.pack_into("<I", header, 28, rf.E32_COMPRESS_BYTEPAIR)
+    struct.pack_into("<I", header, 44, 2 << 24)  # V-format header
+    struct.pack_into("<I", header, 48, len(code))
+    struct.pack_into("<I", header, 100, code_offset)
+    struct.pack_into("<I", header, 124, len(code) + len(rest))
+    return bytes(header) + bp_section(code) + (bp_section(rest) if rest else b"")
+
+
+class RepackFirmwareTest(unittest.TestCase):
+    def test_dedup_fonts_locality_gzip_and_t2_prune(self) -> None:
+        valid_ttf = build_sfnt_font(100, 50, 0, loca_len=202, hmtx_len=300)
+        compact_ccc = build_sfnt_font(100, 50, 0, loca_len=100, hmtx_len=120)
+        self.assertTrue(rf.has_truetype_glyph_tables(valid_ttf))
+        self.assertFalse(rf.has_truetype_glyph_tables(compact_ccc))
+
+        shared_dll = b"SHARED_ROM_DLL_" * 200
+        override_dll = b"ROFS_OVERRIDE__" * 200
+        hal_dll = b"HAL_DLL_BYTES__" * 20
+        rom_bytes = build_synthetic_rom({
+            "sys/bin/shared.dll": shared_dll,
+            "sys/bin/override.dll": b"OLD_ROM_VER____" * 200,
+            "sys/bin/Hal.dll": hal_dll,
+        })
+        rpkg_bytes = build_synthetic_rpkg([
+            ("Z:\\data\\videos\\demo.mp4", b"OEM_VIDEO_" * 500),
+            ("Z:\\sys\\bin\\shared.dll", shared_dll),
+            ("Z:\\sys\\bin\\override.dll", override_dll),
+            ("Z:\\sys\\bin\\Hal.dll", hal_dll),
+            ("Z:\\resource\\Fonts\\S60SC.ccc", compact_ccc),
+            ("Z:\\resource\\Fonts\\HeiseiGothS60.ttf", valid_ttf),
+            ("Z:\\resource\\versions\\sw.txt", b"V 1.0\\nRM-409\\nNokia"),
+            ("Z:\\private\\10202be9\\101f8765.cre", b"CRE_DATA" * 30),
+        ])
+
+        with tempfile.TemporaryDirectory() as td:
+            rom_p = os.path.join(td, "sym.rom")
+            rpkg_p = os.path.join(td, "fw.rpkg")
+            out_zip = os.path.join(td, "rofs.zip")
+            out_rom = os.path.join(td, "sym.rom.gz")
+            with open(rom_p, "wb") as f:
+                f.write(rom_bytes)
+            with open(rpkg_p, "wb") as f:
+                f.write(rpkg_bytes)
+
+            stats = rf.repack_firmware(
+                rom_path=rom_p,
+                rpkg_path=rpkg_p,
+                out_rofs_path=out_zip,
+                out_rom_path=out_rom,
+                gzip_rom=True,
+                prune_mode="none",
+            )
+            self.assertEqual(stats["droppedRomDuplicates"], 1)
+            self.assertEqual(len(stats["droppedRejectedFonts"]), 1)
+            self.assertEqual(stats["droppedRejectedFonts"][0]["path"], "resource/Fonts/S60SC.ccc")
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = zf.namelist()
+                self.assertNotIn("sys/bin/shared.dll", names)
+                self.assertNotIn("resource/Fonts/S60SC.ccc", names)
+                self.assertIn("resource/Fonts/HeiseiGothS60.ttf", names)
+                self.assertIn("sys/bin/Hal.dll", names)
+                self.assertIn("sys/bin/override.dll", names)
+                self.assertIn("data/videos/demo.mp4", names)
+                # Boot locality order: Tier 0 metadata < Tier 1 cenrep < Tier 2 fonts < Tier 4 sys/bin < Tier 6 data/videos
+                self.assertLess(names.index("resource/versions/sw.txt"), names.index("private/10202be9/101f8765.cre"))
+                self.assertLess(names.index("private/10202be9/101f8765.cre"), names.index("resource/Fonts/HeiseiGothS60.ttf"))
+                self.assertLess(names.index("resource/Fonts/HeiseiGothS60.ttf"), names.index("sys/bin/override.dll"))
+                self.assertLess(names.index("sys/bin/override.dll"), names.index("data/videos/demo.mp4"))
+
+            with open(out_rom, "rb") as f:
+                gz_bytes = f.read()
+            self.assertEqual(gz_bytes[:2], b"\x1f\x8b")
+            self.assertEqual(gzip.decompress(gz_bytes), rom_bytes)
+
+            # Verify --prune=safe drops OEM demo video while preserving fonts and sys/bin
+            out_zip_t2 = os.path.join(td, "rofs_t2.zip")
+            stats_t2 = rf.repack_firmware(
+                rom_path=out_rom,  # also verify gzipped input ROM works
+                rpkg_path=out_zip,  # also verify ZIP input works
+                out_rofs_path=out_zip_t2,
+                prune_mode="safe",
+            )
+            self.assertEqual(stats_t2["prunedT2Entries"], 1)
+            with zipfile.ZipFile(out_zip_t2, "r") as zf:
+                self.assertNotIn("data/videos/demo.mp4", zf.namelist())
+                self.assertIn("resource/Fonts/HeiseiGothS60.ttf", zf.namelist())
+                self.assertIn("sys/bin/override.dll", zf.namelist())
+
+    def test_unwrap_bytepair_e32img(self) -> None:
+        code = (b"\x00\x20\xa0\xe3\x1e\xff\x2f\xe1" * 600)
+        rest = (b"\x01\x02\x03\x04" * 200)
+        bp_img = build_bytepair_e32img(code, rest)
+        unwrapped = rf.try_unwrap_bytepair_e32img(bp_img)
+        self.assertIsNotNone(unwrapped)
+        assert unwrapped is not None
+        self.assertEqual(struct.unpack_from("<I", unwrapped, 28)[0], 0)
+        self.assertEqual(unwrapped[160:], code + rest)
+
+
+if __name__ == "__main__":
+    unittest.main()

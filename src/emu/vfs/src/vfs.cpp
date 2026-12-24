@@ -31,6 +31,7 @@
 #include <mem/mem.h>
 #include <mem/ptr.h>
 #include <vfs/journal.h>
+#include <vfs/rpkg_archive.h>
 #include <vfs/vfs.h>
 
 #include <array>
@@ -112,7 +113,7 @@ namespace eka2l1 {
             , file(entry)
             , mem(mem)
             , input_path(inpp) {
-            file_ptr = ptr<std::uint8_t>(file.address_lin).get(mem);
+            file_ptr = mem ? ptr<std::uint8_t>(file.address_lin).get(mem) : nullptr;
             crr_pos = 0;
         }
 
@@ -1124,312 +1125,54 @@ namespace eka2l1 {
             }
             return pi == pattern.size();
         }
+        std::optional<host_path> read_path_pointer_file(const host_path &pointer_path) {
+            if (!common::exists(pointer_path)) {
+                return std::nullopt;
+            }
+            common::ro_std_file_stream stream(pointer_path, true);
+            if (!stream.valid()) {
+                return std::nullopt;
+            }
+            const std::uint64_t sz = stream.size();
+            if (sz == 0 || sz > 4096) {
+                return std::nullopt;
+            }
+            std::string target(static_cast<std::size_t>(sz), '\0');
+            if (stream.read(target.data(), target.size()) != target.size()) {
+                return std::nullopt;
+            }
+            while (!target.empty()
+                && (target.back() == '\n' || target.back() == '\r' || target.back() == ' ' || target.back() == '\t')) {
+                target.pop_back();
+            }
+            if (target.empty()) {
+                return std::nullopt;
+            }
+            return host_path(target);
+        }
     }
-
-    struct rpkg_entry_record {
-        std::uint64_t data_offset = 0;
-        std::uint64_t data_size = 0;
-        std::uint64_t attrib = 0;
-        std::uint64_t time = 0;
-        std::string name;      // Original filename spelling (UTF-8)
-        std::string rel_orig;  // Original relative path with '/' separator (UTF-8)
-        std::string rel_lower; // Lowercase relative path with '/' separator (UTF-8)
-        bool is_dir = false;
-    };
-
-    class rpkg_archive {
-#if EKA2L1_PLATFORM(WIN32)
-        FILE *file_ = nullptr;
-        mutable std::mutex io_mutex_;
-#else
-        int fd_ = -1;
-#endif
-        std::unordered_map<std::string, rpkg_entry_record> entries_;
-        std::unordered_map<std::string, std::vector<rpkg_entry_record>> dirs_;
-
-    public:
-        rpkg_archive() = default;
-        ~rpkg_archive() {
-#if EKA2L1_PLATFORM(WIN32)
-            if (file_) {
-                fclose(file_);
-                file_ = nullptr;
-            }
-#else
-            if (fd_ >= 0) {
-                ::close(fd_);
-                fd_ = -1;
-            }
-#endif
-        }
-
-        static std::shared_ptr<rpkg_archive> open(const host_path &rpkg_path) {
-            FILE *scan = common::open_c_file(rpkg_path, "rb");
-            if (!scan) {
-                return nullptr;
-            }
-
-            std::uint32_t magic[4]{};
-            if (fread(magic, 4, 4, scan) != 4) {
-                fclose(scan);
-                return nullptr;
-            }
-            if (magic[0] != 'R' || magic[1] != 'P' || magic[2] != 'K'
-                || (magic[3] != 'G' && magic[3] != '2')) {
-                fclose(scan);
-                return nullptr;
-            }
-            const bool is_ver_one = (magic[3] == 'G');
-
-            std::uint8_t header_tail[16]{};
-            const std::size_t tail_need = is_ver_one ? 8 : 16;
-            if (fread(header_tail, 1, tail_need, scan) != tail_need) {
-                fclose(scan);
-                return nullptr;
-            }
-
-            auto archive = std::make_shared<rpkg_archive>();
-            // Root directory always exists.
-            rpkg_entry_record root_rec;
-            root_rec.is_dir = true;
-            archive->entries_.emplace("", root_rec);
-            archive->dirs_.emplace("", std::vector<rpkg_entry_record>{});
-
-            std::unordered_map<std::string, std::unordered_map<std::string, std::size_t>> dir_child_idx;
-            std::vector<char16_t> path_buf;
-
-            while (!feof(scan)) {
-                std::uint64_t hdr3[3]{};
-                const std::size_t r = fread(hdr3, 1, 24, scan);
-                if (r != 24) {
-                    break;
-                }
-                const std::uint64_t attrib = hdr3[0];
-                const std::uint64_t mtime = hdr3[1];
-                const std::uint64_t path_len = hdr3[2];
-                if (path_len > 4096) {
-                    break;
-                }
-                path_buf.resize(static_cast<std::size_t>(path_len));
-                if (path_len > 0 && fread(path_buf.data(), 2, static_cast<std::size_t>(path_len), scan) != path_len) {
-                    break;
-                }
-                std::uint64_t data_size = 0;
-                if (fread(&data_size, 1, 8, scan) != 8) {
-                    break;
-                }
-
-#if EKA2L1_PLATFORM(WIN32)
-                const std::uint64_t data_offset = static_cast<std::uint64_t>(_ftelli64(scan));
-                if (_fseeki64(scan, static_cast<__int64>(data_size), SEEK_CUR) != 0) {
-                    break;
-                }
-#else
-                const off_t off_now = ftello(scan);
-                if (off_now < 0) {
-                    break;
-                }
-                const std::uint64_t data_offset = static_cast<std::uint64_t>(off_now);
-                if (fseeko(scan, static_cast<off_t>(data_size), SEEK_CUR) != 0) {
-                    break;
-                }
-#endif
-
-                if (path_len <= 3) {
-                    continue;
-                }
-                std::u16string rel_u16(path_buf.data() + 3, static_cast<std::size_t>(path_len - 3));
-                std::string rel_orig = common::ucs2_to_utf8(rel_u16);
-                for (char &c : rel_orig) {
-                    if (c == '\\') {
-                        c = '/';
-                    }
-                }
-                while (!rel_orig.empty() && rel_orig.front() == '/') {
-                    rel_orig.erase(rel_orig.begin());
-                }
-                while (!rel_orig.empty() && rel_orig.back() == '/') {
-                    rel_orig.pop_back();
-                }
-                if (rel_orig.empty()) {
-                    continue;
-                }
-
-                // Register every intermediate directory prefix, preserving exact spelling.
-                std::string cur_orig;
-                std::string cur_lower;
-                std::size_t pos = 0;
-                while (true) {
-                    const std::size_t slash = rel_orig.find('/', pos);
-                    const bool is_leaf = (slash == std::string::npos);
-                    const std::string comp = is_leaf
-                        ? rel_orig.substr(pos)
-                        : rel_orig.substr(pos, slash - pos);
-                    if (comp.empty()) {
-                        if (is_leaf) break;
-                        pos = slash + 1;
-                        continue;
-                    }
-                    const std::string parent_lower = cur_lower;
-                    if (!cur_orig.empty()) {
-                        cur_orig.push_back('/');
-                        cur_lower.push_back('/');
-                    }
-                    cur_orig += comp;
-                    cur_lower += ascii_lower_str(comp);
-
-                    if (!is_leaf) {
-                        if (archive->entries_.find(cur_lower) == archive->entries_.end()) {
-                            rpkg_entry_record drec;
-                            drec.name = comp;
-                            drec.rel_orig = cur_orig;
-                            drec.rel_lower = cur_lower;
-                            drec.is_dir = true;
-                            archive->entries_.emplace(cur_lower, drec);
-                            archive->dirs_.emplace(cur_lower, std::vector<rpkg_entry_record>{});
-
-                            auto &idx_map = dir_child_idx[parent_lower];
-                            const std::string comp_lower = ascii_lower_str(comp);
-                            if (idx_map.find(comp_lower) == idx_map.end()) {
-                                auto &vec = archive->dirs_[parent_lower];
-                                idx_map.emplace(comp_lower, vec.size());
-                                vec.push_back(std::move(drec));
-                            }
-                        }
-                        pos = slash + 1;
-                    } else {
-                        rpkg_entry_record frec;
-                        frec.data_offset = data_offset;
-                        frec.data_size = data_size;
-                        frec.attrib = attrib;
-                        frec.time = mtime;
-                        frec.name = comp;
-                        frec.rel_orig = cur_orig;
-                        frec.rel_lower = cur_lower;
-                        frec.is_dir = false;
-                        archive->entries_[cur_lower] = frec;
-
-                        auto &idx_map = dir_child_idx[parent_lower];
-                        const std::string comp_lower = ascii_lower_str(comp);
-                        auto &vec = archive->dirs_[parent_lower];
-                        auto it = idx_map.find(comp_lower);
-                        if (it == idx_map.end()) {
-                            idx_map.emplace(comp_lower, vec.size());
-                            vec.push_back(std::move(frec));
-                        } else {
-                            vec[it->second] = std::move(frec);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            fclose(scan);
-
-#if EKA2L1_PLATFORM(WIN32)
-            archive->file_ = common::open_c_file(rpkg_path, "rb");
-            if (!archive->file_) {
-                return nullptr;
-            }
-#else
-            archive->fd_ = ::open(rpkg_path.utf8().c_str(), O_RDONLY);
-            if (archive->fd_ < 0) {
-                return nullptr;
-            }
-#endif
-            return archive;
-        }
-
-        const rpkg_entry_record *find_entry(const std::string &rel_lower) const {
-            const auto it = entries_.find(rel_lower);
-            return (it != entries_.end()) ? &it->second : nullptr;
-        }
-
-        const rpkg_entry_record *find_file(const std::string &rel_lower) const {
-            const auto *rec = find_entry(rel_lower);
-            return (rec && !rec->is_dir) ? rec : nullptr;
-        }
-
-        const std::vector<rpkg_entry_record> *list_dir(const std::string &dir_lower) const {
-            const auto it = dirs_.find(dir_lower);
-            return (it != dirs_.end()) ? &it->second : nullptr;
-        }
-
-        std::size_t read_at(const std::uint64_t offset, void *buf, const std::size_t len) const {
-            if (len == 0) {
-                return 0;
-            }
-#if EKA2L1_PLATFORM(WIN32)
-            std::lock_guard<std::mutex> lock(io_mutex_);
-            if (!file_) {
-                return 0;
-            }
-            if (_fseeki64(file_, static_cast<__int64>(offset), SEEK_SET) != 0) {
-                return 0;
-            }
-            return fread(buf, 1, len, file_);
-#else
-            if (fd_ < 0) {
-                return 0;
-            }
-            std::size_t done = 0;
-            auto *dst = static_cast<std::uint8_t *>(buf);
-            while (done < len) {
-                const ssize_t n = ::pread(fd_, dst + done, len - done, static_cast<off_t>(offset + done));
-                if (n < 0) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    break;
-                }
-                if (n == 0) {
-                    break;
-                }
-                done += static_cast<std::size_t>(n);
-            }
-            return done;
-#endif
-        }
-
-        bool extract_to_file(const rpkg_entry_record &rec, const host_path &dest) const {
-            if (rec.is_dir) {
-                common::create_directories(dest);
-                return true;
-            }
-            common::create_directories(dest.parent());
-            common::wo_std_file_stream wf(dest, true);
-            if (!wf.valid()) {
-                return false;
-            }
-            std::array<char, 0x10000> buf;
-            std::uint64_t left = rec.data_size;
-            std::uint64_t off = rec.data_offset;
-            while (left > 0) {
-                const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
-                if (read_at(off, buf.data(), take) != take) {
-                    return false;
-                }
-                if (wf.write(buf.data(), take) != take) {
-                    return false;
-                }
-                off += take;
-                left -= take;
-            }
-            return true;
-        }
-    };
 
     struct rpkg_file : public file {
         std::shared_ptr<rpkg_archive> archive_;
         rpkg_entry_record rec_;
         guest_path input_name_;
+        std::uint64_t payload_offset_ = 0;
+        bool payload_valid_ = false;
+        std::shared_ptr<const std::vector<std::uint8_t>> decompressed_;
         std::uint64_t pos_ = 0;
+        bool failed_ = false;
         bool closed_ = false;
 
         rpkg_file(std::shared_ptr<rpkg_archive> archive, rpkg_entry_record rec, const guest_path &inpp)
             : archive_(std::move(archive))
             , rec_(std::move(rec))
             , input_name_(inpp) {
+            if (archive_ && rec_.compression_method == 0) {
+                payload_valid_ = archive_->resolve_payload_offset(rec_, payload_offset_);
+                if (!payload_valid_) {
+                    failed_ = true;
+                }
+            }
         }
 
         std::uint64_t size() const override {
@@ -1437,7 +1180,7 @@ namespace eka2l1 {
         }
 
         bool valid() override {
-            return !closed_ && archive_ && pos_ < rec_.data_size;
+            return !closed_ && !failed_ && archive_ && pos_ < rec_.data_size;
         }
 
         int file_mode() const override {
@@ -1445,13 +1188,31 @@ namespace eka2l1 {
         }
 
         std::size_t read_file(void *data, std::uint32_t size, std::uint32_t count) override {
-            if (closed_ || !archive_ || pos_ >= rec_.data_size || size == 0 || count == 0) {
+            if (closed_ || failed_ || !archive_ || pos_ >= rec_.data_size || size == 0 || count == 0) {
                 return 0;
             }
-            const std::uint64_t want = std::min<std::uint64_t>(static_cast<std::uint64_t>(size) * count, rec_.data_size - pos_);
-            const std::size_t got = archive_->read_at(rec_.data_offset + pos_, data, static_cast<std::size_t>(want));
-            pos_ += got;
-            return got;
+            const std::uint64_t want = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(size) * count, rec_.data_size - pos_);
+            if (rec_.compression_method == 0) {
+                if (!payload_valid_) {
+                    failed_ = true;
+                    return 0;
+                }
+                const std::size_t got = archive_->read_at(
+                    payload_offset_ + pos_, data, static_cast<std::size_t>(want));
+                pos_ += got;
+                return got;
+            }
+            if (!decompressed_) {
+                decompressed_ = archive_->read_decompressed_entry(rec_);
+                if (!decompressed_ || decompressed_->size() < rec_.data_size) {
+                    failed_ = true;
+                    return 0;
+                }
+            }
+            std::memcpy(data, decompressed_->data() + pos_, static_cast<std::size_t>(want));
+            pos_ += want;
+            return static_cast<std::size_t>(want);
         }
 
         std::size_t write_file(const void * /*data*/, std::uint32_t /*size*/, std::uint32_t /*count*/) override {
@@ -1488,6 +1249,7 @@ namespace eka2l1 {
 
         bool close() override {
             closed_ = true;
+            decompressed_.reset();
             return true;
         }
 
@@ -1519,6 +1281,7 @@ namespace eka2l1 {
         std::vector<rpkg_entry_record> entries_;
         std::string filter_;
         epoc::uid_type utype_;
+        std::function<bool(const std::string &)> is_raw_touched_;
         std::size_t index_ = 0;
         std::optional<entry_info> peek_info_;
         bool peeking_ = false;
@@ -1526,14 +1289,16 @@ namespace eka2l1 {
     public:
         rpkg_directory(abstract_file_system *inst, std::shared_ptr<rpkg_archive> archive,
             guest_path vir_path, std::vector<rpkg_entry_record> entries, std::string filter,
-            epoc::uid_type type, const std::uint32_t attrib)
+            epoc::uid_type type, const std::uint32_t attrib,
+            std::function<bool(const std::string &)> is_raw_touched = {})
             : directory(attrib)
             , inst_(inst)
             , archive_(std::move(archive))
             , vir_path_(std::move(vir_path))
             , entries_(std::move(entries))
             , filter_(std::move(filter))
-            , utype_(type) {
+            , utype_(type)
+            , is_raw_touched_(std::move(is_raw_touched)) {
         }
 
         std::optional<entry_info> get_next_entry() override {
@@ -1563,8 +1328,9 @@ namespace eka2l1 {
                     && (utype_.uid1 || utype_.uid2 || utype_.uid3)) {
                     std::array<std::uint32_t, 4> checked_uid{};
                     bool read_ok = false;
-                    if (rec.data_size >= sizeof(checked_uid) && rec.data_offset > 0 && archive_) {
-                        read_ok = archive_->read_at(rec.data_offset, checked_uid.data(), sizeof(checked_uid)) == sizeof(checked_uid);
+                    const bool touched = is_raw_touched_ && is_raw_touched_(rec.rel_lower);
+                    if (rec.in_archive && !touched && archive_ && rec.data_size >= sizeof(checked_uid)) {
+                        read_ok = archive_->read_entry_prefix(rec, checked_uid.data(), sizeof(checked_uid));
                     } else if (auto f = inst_->open_file(path_to_retinfo, READ_MODE | BIN_MODE)) {
                         read_ok = f->read_file(checked_uid.data(), 1, sizeof(checked_uid)) == sizeof(checked_uid);
                     }
@@ -1666,6 +1432,122 @@ namespace eka2l1 {
             return true;
         }
 
+        guest_path build_normalized_guest_path(const guest_path &orig_path, const std::string &rel_orig) const {
+            std::string root_utf8 = orig_path.root_name().utf8();
+            if (root_utf8.empty()) {
+                root_utf8 = "Z:";
+            }
+            std::string out = root_utf8 + "\\";
+            for (const char c : rel_orig) {
+                out.push_back(c == '/' ? '\\' : c);
+            }
+            return guest_path::from_utf8(out);
+        }
+
+        const loader::rom_dir *find_rom_dir(const std::string &rel_lower) const {
+            if (!rom_cache || rom_cache->root.root_dirs.empty()) {
+                return nullptr;
+            }
+            const loader::rom_dir *cur = &(rom_cache->root.root_dirs[0].dir);
+            if (rel_lower.empty()) {
+                return cur;
+            }
+
+            std::size_t pos = 0;
+            while (pos < rel_lower.size()) {
+                const std::size_t slash = rel_lower.find('/', pos);
+                const std::string comp = (slash == std::string::npos)
+                    ? rel_lower.substr(pos)
+                    : rel_lower.substr(pos, slash - pos);
+                if (!comp.empty()) {
+                    const guest_path target = guest_path::from_utf8(comp);
+                    auto it = std::lower_bound(cur->subdirs.begin(), cur->subdirs.end(), target,
+                        [](const loader::rom_dir &lhs, const guest_path &rhs) {
+                            return guest_path(lhs.name) < rhs;
+                        });
+                    if (it != cur->subdirs.end() && guest_path(it->name) == target) {
+                        cur = &(*it);
+                    } else {
+                        // Fallback linear scan in case a synthetic ROM dir was not pre-sorted.
+                        const loader::rom_dir *found = nullptr;
+                        for (const auto &sub : cur->subdirs) {
+                            if (guest_path(sub.name) == target) {
+                                found = &sub;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            return nullptr;
+                        }
+                        cur = found;
+                    }
+                }
+                if (slash == std::string::npos) {
+                    break;
+                }
+                pos = slash + 1;
+            }
+            return cur;
+        }
+
+        const loader::rom_entry *find_rom_file_entry(const std::string &rel_lower) const {
+            if (rel_lower.empty() || !rom_cache || rom_cache->root.root_dirs.empty()) {
+                return nullptr;
+            }
+            const std::size_t slash = rel_lower.rfind('/');
+            const std::string parent_lower = (slash == std::string::npos) ? std::string() : rel_lower.substr(0, slash);
+            const std::string leaf = (slash == std::string::npos) ? rel_lower : rel_lower.substr(slash + 1);
+            if (leaf.empty()) {
+                return nullptr;
+            }
+            const loader::rom_dir *dir = find_rom_dir(parent_lower);
+            if (!dir) {
+                return nullptr;
+            }
+            const guest_path target = guest_path::from_utf8(leaf);
+            auto it = std::lower_bound(dir->entries.begin(), dir->entries.end(), target,
+                [](const loader::rom_entry &lhs, const guest_path &rhs) {
+                    return guest_path(lhs.name) < rhs;
+                });
+            if (it != dir->entries.end() && !it->dir && !(it->attrib & 0x10) && guest_path(it->name) == target) {
+                return &(*it);
+            }
+            for (const auto &ent : dir->entries) {
+                if (!ent.dir && !(ent.attrib & 0x10) && guest_path(ent.name) == target) {
+                    return &ent;
+                }
+            }
+            return nullptr;
+        }
+
+        std::uint64_t rom_timestamp() const {
+            if (!rom_cache) {
+                return 0;
+            }
+            return (rom_cache->header.rom_base == loader::EKA1_ROM_BASE)
+                ? rom_cache->header.eka1_diff0.time
+                : rom_cache->header.eka2_diff0.time;
+        }
+
+        bool extract_rom_entry_to_file(const loader::rom_entry &ent, const host_path &dest) const {
+            if (!mem) {
+                return false;
+            }
+            std::uint8_t *src = ptr<std::uint8_t>(ent.address_lin).get(mem);
+            if (!src && ent.size > 0) {
+                return false;
+            }
+            common::create_directories(dest.parent());
+            common::wo_std_file_stream wf(dest, true);
+            if (!wf.valid()) {
+                return false;
+            }
+            if (ent.size > 0 && wf.write(src, ent.size) != ent.size) {
+                return false;
+            }
+            return true;
+        }
+
         bool is_raw_touched(const std::string &rel_lower) const {
             std::lock_guard<std::mutex> lock(rpkg_mat_mutex_);
             return raw_path_touched_.find(rel_lower) != raw_path_touched_.end();
@@ -1677,7 +1559,9 @@ namespace eka2l1 {
             if (!base.empty() && !eka2l1::is_separator(static_cast<char>(base.back()))) {
                 base += eka2l1::get_separator();
             }
-            base /= host_path(common::lowercase_string(firmcode));
+            if (!firmcode.empty()) {
+                base /= host_path(common::lowercase_string(firmcode));
+            }
             if (!rel_orig.empty()) {
                 base /= host_path(rel_orig);
             }
@@ -1730,11 +1614,30 @@ namespace eka2l1 {
             rpkg_drive_ = drv;
 
             if (!firmcode.empty()) {
-                const host_path rpkg_file_path{ add_path(physical_path, common::lowercase_string(firmcode) + ".rpkg") };
-                if (common::exists(rpkg_file_path)) {
-                    rpkg_ = rpkg_archive::open(rpkg_file_path);
+                const std::string fc_low = common::lowercase_string(firmcode);
+                const host_path pointer_path{ add_path(physical_path, fc_low + ".rpkg.path") };
+                if (const auto target_opt = read_path_pointer_file(pointer_path)) {
+                    rpkg_ = rpkg_archive::open(*target_opt);
                     if (rpkg_) {
-                        LOG_INFO(VFS, "Mounted in-place RPKG archive {} for drive Z:", rpkg_file_path);
+                        LOG_INFO(VFS, "Mounted in-place ROFS archive {} (via {}) for drive Z:", *target_opt, pointer_path);
+                    }
+                }
+                if (!rpkg_) {
+                    const host_path rpkg_file_path{ add_path(physical_path, fc_low + ".rpkg") };
+                    if (common::exists(rpkg_file_path)) {
+                        rpkg_ = rpkg_archive::open(rpkg_file_path);
+                        if (rpkg_) {
+                            LOG_INFO(VFS, "Mounted in-place ROFS archive {} for drive Z:", rpkg_file_path);
+                        }
+                    }
+                }
+                if (!rpkg_) {
+                    const host_path zip_file_path{ add_path(physical_path, fc_low + ".zip") };
+                    if (common::exists(zip_file_path)) {
+                        rpkg_ = rpkg_archive::open(zip_file_path);
+                        if (rpkg_) {
+                            LOG_INFO(VFS, "Mounted in-place ROFS ZIP archive {} for drive Z:", zip_file_path);
+                        }
                     }
                 }
             }
@@ -1752,35 +1655,55 @@ namespace eka2l1 {
         }
 
         bool exists(const guest_path &path) override {
-            if (!rpkg_) {
-                return physical_file_system::exists(path);
-            }
             std::string rel_lower, rel_orig;
             if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
                 return false;
             }
-            if (rpkg_->find_entry(rel_lower) != nullptr) {
+            if (rpkg_ && rpkg_->find_entry(rel_lower) != nullptr) {
                 return true;
             }
-            return physical_file_system::exists(path);
+            const guest_path phys_lookup = build_normalized_guest_path(path, rel_orig);
+            if (physical_file_system::exists(phys_lookup)) {
+                return true;
+            }
+            if (find_rom_file_entry(rel_lower) != nullptr || find_rom_dir(rel_lower) != nullptr) {
+                return true;
+            }
+            return false;
         }
 
         std::optional<host_path> get_raw_path(const guest_path &path) override {
-            if (!rpkg_) {
-                return physical_file_system::get_raw_path(path);
-            }
             std::string rel_lower, rel_orig;
             if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
                 return std::nullopt;
             }
-            const auto *rec = rpkg_->find_entry(rel_lower);
-            const host_path phys = build_physical_rom_path(rec ? rec->rel_orig : rel_orig);
+            const auto *rec = rpkg_ ? rpkg_->find_entry(rel_lower) : nullptr;
+            const auto *rom_ent = find_rom_file_entry(rel_lower);
+            const auto *rom_d = find_rom_dir(rel_lower);
+            if (!rpkg_ && !rom_ent && !rom_d) {
+                return physical_file_system::get_raw_path(path);
+            }
+            std::string mat_rel = rel_orig;
+            if (rec) {
+                mat_rel = rec->rel_orig;
+            } else if (rom_ent) {
+                const std::size_t slash = rel_orig.rfind('/');
+                const std::string ent_name = common::ucs2_to_utf8(rom_ent->name);
+                mat_rel = (slash == std::string::npos) ? ent_name : (rel_orig.substr(0, slash + 1) + ent_name);
+            }
+            const host_path phys = build_physical_rom_path(mat_rel);
             {
                 std::lock_guard<std::mutex> lock(rpkg_mat_mutex_);
                 raw_path_touched_.insert(rel_lower);
                 if (!common::exists(phys)) {
                     if (rec) {
                         rpkg_->extract_to_file(*rec, phys);
+                    } else if (rom_ent) {
+                        if (!extract_rom_entry_to_file(*rom_ent, phys) && !rel_orig.empty()) {
+                            common::create_directories(phys.parent());
+                        }
+                    } else if (rom_d) {
+                        common::create_directories(phys);
                     } else if (!rel_orig.empty()) {
                         common::create_directories(phys.parent());
                     }
@@ -1790,15 +1713,13 @@ namespace eka2l1 {
         }
 
         abstract_file_system_err_code is_entry_in_rom(const guest_path &path) override {
-            // Don't bother getting an entry if it's not even available on host
-            if (!exists(path)) {
+            std::string rel_lower, rel_orig;
+            if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
                 return abstract_file_system_err_code::no;
             }
-
-            if (rom_cache->burn_tree_find_entry(path)) {
+            if (find_rom_file_entry(rel_lower) != nullptr) {
                 return abstract_file_system_err_code::ok;
             }
-
             return abstract_file_system_err_code::no;
         }
 
@@ -1808,61 +1729,48 @@ namespace eka2l1 {
                 return nullptr;
             }
 
-            // Don't bother getting an entry if it's not even available on host
-            if (!exists(path)) {
+            std::string rel_lower, rel_orig;
+            if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
                 return nullptr;
             }
 
-            guest_path new_path = path;
+            const guest_path phys_lookup = build_normalized_guest_path(path, rel_orig);
+            const loader::rom_entry *entry = find_rom_file_entry(rel_lower);
 
-            if (static_cast<int>(ver) >= static_cast<int>(epocver::eka2)) {
-                if (new_path.substr(2, 12) == u"\\system\\libs") {
-                    new_path.replace(2, 12, u"\\sys\\bin");
-                } else if (new_path.substr(2, 16) == u"\\system\\programs") {
-                    new_path.replace(2, 16, u"\\sys\\bin");
+            if (is_raw_touched(rel_lower)) {
+                auto ff = physical_file_system::open_file(phys_lookup, mode);
+                if (ff && (!entry || ((mode & PREFER_PHYSICAL) && (ff->size() != entry->size)))) {
+                    return ff;
                 }
-            }
-
-            auto entry = rom_cache->burn_tree_find_entry(new_path);
-
-            if (rpkg_) {
-                std::string rel_lower, rel_orig;
-                if (!normalize_rom_rel_path(new_path, rel_lower, rel_orig)) {
-                    return nullptr;
-                }
-                if (is_raw_touched(rel_lower)) {
-                    auto ff = physical_file_system::open_file(new_path, mode);
-                    if (!entry || (ff && (mode & PREFER_PHYSICAL) && (ff->size() != entry->size))) {
-                        return ff;
-                    }
+                if (entry) {
                     return std::make_unique<rom_file>(mem, rom_cache, *entry, path);
                 }
-                const auto *rec = rpkg_->find_file(rel_lower);
-                if (rec) {
+                return ff;
+            }
+
+            if (rpkg_) {
+                if (const auto *rec = rpkg_->find_file(rel_lower)) {
                     if (!entry || ((mode & PREFER_PHYSICAL) && (rec->data_size != entry->size))) {
                         return std::make_unique<rpkg_file>(rpkg_, *rec, path);
                     }
                     return std::make_unique<rom_file>(mem, rom_cache, *entry, path);
                 }
-                auto ff = physical_file_system::open_file(new_path, mode);
-                if (!entry || (ff && (mode & PREFER_PHYSICAL) && (ff->size() != entry->size))) {
-                    return ff;
-                }
-                return std::make_unique<rom_file>(mem, rom_cache, *entry, path);
             }
 
-            auto ff = physical_file_system::open_file(new_path, mode);
-
-            // Dont change order!
-            if (!entry || (ff && (mode & PREFER_PHYSICAL) && (ff->size() != entry->size))) {
+            auto ff = physical_file_system::open_file(phys_lookup, mode);
+            if (ff && (!entry || ((mode & PREFER_PHYSICAL) && (ff->size() != entry->size)))) {
                 return ff;
             }
 
-            return std::make_unique<rom_file>(mem, rom_cache, *entry, path);
+            if (entry) {
+                return std::make_unique<rom_file>(mem, rom_cache, *entry, path);
+            }
+
+            return nullptr;
         }
 
         std::unique_ptr<directory> open_directory(const guest_path &path, epoc::uid_type type, const std::uint32_t attrib) override {
-            if (!rpkg_) {
+            if (!rpkg_ && (!rom_cache || rom_cache->root.root_dirs.empty())) {
                 return physical_file_system::open_directory(path, type, attrib);
             }
             guest_path vir_path = path;
@@ -1891,10 +1799,14 @@ namespace eka2l1 {
                 vir_path = eka2l1::root_path(vir_path);
             }
 
-            const auto *rpkg_children = rpkg_->list_dir(dir_lower);
-            const host_path phys_dir = build_physical_rom_path(dir_orig);
+            const auto *rpkg_children = rpkg_ ? rpkg_->list_dir(dir_lower) : nullptr;
+            const guest_path phys_lookup = build_normalized_guest_path(vir_path, dir_orig);
+            const auto phys_opt = physical_file_system::get_raw_path(phys_lookup);
+            const host_path phys_dir = phys_opt.has_value() ? *phys_opt : build_physical_rom_path(dir_orig);
             const bool phys_exists = common::exists(phys_dir) && common::is_dir(phys_dir);
-            if (!rpkg_children && !phys_exists) {
+            const loader::rom_dir *rom_d = find_rom_dir(dir_lower);
+
+            if (!rpkg_children && !phys_exists && !rom_d) {
                 return nullptr;
             }
 
@@ -1924,59 +1836,98 @@ namespace eka2l1 {
                             extra.rel_lower = dir_lower.empty() ? nm_low : (dir_lower + "/" + nm_low);
                             extra.is_dir = (dent.type == common::FILE_DIRECTORY);
                             extra.data_size = extra.is_dir ? 0 : common::file_size(phys_dir / dent.name);
+                            extra.in_archive = false;
                             merged.push_back(std::move(extra));
                         }
                     }
                 }
             }
+            if (rom_d) {
+                const std::uint64_t rtime = rom_timestamp();
+                for (const auto &rent : rom_d->entries) {
+                    const std::string nm = common::ucs2_to_utf8(rent.name);
+                    if (nm.empty()) {
+                        continue;
+                    }
+                    const std::string nm_low = ascii_lower_str(nm);
+                    if (seen.insert(nm_low).second) {
+                        rpkg_entry_record extra;
+                        extra.name = nm;
+                        extra.rel_orig = dir_orig.empty() ? nm : (dir_orig + "/" + nm);
+                        extra.rel_lower = dir_lower.empty() ? nm_low : (dir_lower + "/" + nm_low);
+                        extra.is_dir = (rent.attrib & 0x10) != 0 || rent.dir.has_value();
+                        extra.data_size = extra.is_dir ? 0 : rent.size;
+                        extra.time = rtime;
+                        extra.in_archive = false;
+                        merged.push_back(std::move(extra));
+                    }
+                }
+            }
 
-            return std::make_unique<rpkg_directory>(this, rpkg_, vir_path, std::move(merged), filter, type, attrib);
+            return std::make_unique<rpkg_directory>(
+                this, rpkg_, vir_path, std::move(merged), filter, type, attrib,
+                [this](const std::string &rel) { return is_raw_touched(rel); });
         }
 
         std::optional<entry_info> get_entry_info(const guest_path &path) override {
-            // Don't bother getting an entry if it's not even available on host
-            if (!exists(path)) {
+            std::string rel_lower, rel_orig;
+            if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
                 return std::nullopt;
             }
 
-            auto entry = rom_cache->burn_tree_find_entry(path);
+            const std::uint32_t drv_attrib = mappings[static_cast<int>(rpkg_drive_)].first.attribute;
+            const guest_path phys_lookup = build_normalized_guest_path(path, rel_orig);
 
-            if (!entry) {
-                if (rpkg_) {
-                    std::string rel_lower, rel_orig;
-                    if (!normalize_rom_rel_path(path, rel_lower, rel_orig)) {
-                        return std::nullopt;
-                    }
-                    if (is_raw_touched(rel_lower)) {
-                        if (auto phys_info = physical_file_system::get_entry_info(path)) {
-                            return phys_info;
-                        }
-                    }
-                    if (const auto *rec = rpkg_->find_entry(rel_lower)) {
-                        entry_info info;
-                        info.type = rec->is_dir ? io_component_type::dir : io_component_type::file;
-                        info.size = rec->is_dir ? 0 : static_cast<std::size_t>(rec->data_size);
-                        info.last_write = rec->time;
-                        info.full_path = path;
-                        info.name = rec->name.empty() ? path.filename() : guest_path::from_utf8(rec->name);
-                        info.attribute = mappings[static_cast<int>(rpkg_drive_)].first.attribute;
-                        return info;
-                    }
-                }
-                return physical_file_system::get_entry_info(path);
+            if (const loader::rom_entry *entry = find_rom_file_entry(rel_lower)) {
+                entry_info info;
+                info.type = io_component_type::file;
+                info.has_raw_attribute = true;
+                info.raw_attribute = entry->attrib;
+                info.size = entry->size;
+                info.name = guest_path(entry->name);
+                info.full_path = path;
+                info.last_write = rom_timestamp();
+                info.attribute = drv_attrib;
+                return info;
             }
 
-            entry_info info;
-            info.type = (entry->attrib & 0x10) ? io_component_type::dir : io_component_type::file;
-            info.has_raw_attribute = true;
-            info.raw_attribute = entry->attrib;
-            info.size = entry->size;
-            info.name = guest_path(entry->name);
-            info.full_path = path;
-            info.last_write = (rom_cache->header.rom_base == loader::EKA1_ROM_BASE) ? rom_cache->header.eka1_diff0.time
-                                                                                    : rom_cache->header.eka2_diff0.time;
+            if (is_raw_touched(rel_lower)) {
+                if (auto phys_info = physical_file_system::get_entry_info(phys_lookup)) {
+                    return phys_info;
+                }
+            }
 
-            return info;
+            if (rpkg_) {
+                if (const auto *rec = rpkg_->find_entry(rel_lower)) {
+                    entry_info info;
+                    info.type = rec->is_dir ? io_component_type::dir : io_component_type::file;
+                    info.size = rec->is_dir ? 0 : static_cast<std::size_t>(rec->data_size);
+                    info.last_write = rec->time;
+                    info.full_path = path;
+                    info.name = rec->name.empty() ? path.filename() : guest_path::from_utf8(rec->name);
+                    info.attribute = drv_attrib;
+                    return info;
+                }
+            }
+
+            if (auto phys_info = physical_file_system::get_entry_info(phys_lookup)) {
+                return phys_info;
+            }
+
+            if (const loader::rom_dir *rom_d = find_rom_dir(rel_lower)) {
+                entry_info info;
+                info.type = io_component_type::dir;
+                info.has_raw_attribute = true;
+                info.raw_attribute = 0x10;
+                info.size = 0;
+                info.name = rel_lower.empty() ? guest_path(u"") : guest_path(rom_d->name);
+                info.full_path = path;
+                info.last_write = rom_timestamp();
+                info.attribute = drv_attrib;
+                return info;
+            }
+
+            return std::nullopt;
         }
 
         std::optional<guest_path> find_entry_with_address(const guest_path &clue, const address addr) override {

@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Offline Symbian firmware repacker for EKA2L1 / Retrom.
+
+Repacks a (SYM.ROM, orig.rpkg|rofs.zip) pair into:
+  1. A lossless deduplicated, boot-locality-sorted DEFLATE-6 ROFS ZIP
+     (removing byte-identical SYM.ROM duplicates and SFNT-invalid compact
+     .ccc fonts rejected by EKA2L1's FreeType adapter while preserving
+     HeiseiGothS60.ttf and all working fonts; optionally unwrapping
+     BytePair E32Images; optionally applying --prune=safe T2 pruning).
+  2. Optionally a gzipped (or raw copied) SYM.ROM for transparent gzip loading.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import struct
+import sys
+import zipfile
+import zlib
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+
+E32IMG_SIGNATURE = b"EPOC"
+E32_COMPRESS_BYTEPAIR = 0x102822AA
+ZIP_FIXED_DATE_TIME = (2008, 1, 1, 0, 0, 0)
+
+
+@dataclass
+class ArchiveEntry:
+    rel_orig: str
+    rel_lower: str
+    data: bytes
+
+
+def _is_gzip(data: bytes) -> bool:
+    return len(data) >= 2 and data[0] == 0x1F and data[1] == 0x8B
+
+
+def read_rom_bytes(path: str) -> bytes:
+    with open(path, "rb") as f:
+        raw = f.read()
+    if _is_gzip(raw):
+        return gzip.decompress(raw)
+    return raw
+
+
+def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
+    if len(rom_data) < 512:
+        raise ValueError(f"ROM image too small ({len(rom_data)} bytes)")
+    rom_base, _rom_size, root_dir_list_addr = struct.unpack_from("<III", rom_data, 140)
+    rdl_off = root_dir_list_addr - rom_base
+    if rdl_off < 0 or rdl_off + 4 > len(rom_data):
+        raise ValueError("Invalid ROM root_dir_list offset")
+
+    num_roots = struct.unpack_from("<I", rom_data, rdl_off)[0]
+    entries: Dict[str, Tuple[str, bytes]] = {}
+
+    def walk_dir(dir_off: int, prefix: str) -> None:
+        if dir_off < 0 or dir_off + 4 > len(rom_data):
+            return
+        dsize = struct.unpack_from("<I", rom_data, dir_off)[0]
+        pos = dir_off + 4
+        # Match EKA2L1 rom.cpp::read_rom_dir(): loop while (tell() - dir_off) < dsize.
+        loop_end = min(len(rom_data), dir_off + dsize)
+        while pos < loop_end and pos + 10 <= len(rom_data):
+            esz, eaddr, attrib, nlen = struct.unpack_from("<IIBB", rom_data, pos)
+            pos += 10
+            name_end = pos + nlen * 2
+            if name_end > len(rom_data):
+                break
+            name = rom_data[pos:name_end].decode("utf-16le", errors="replace")
+            pos = name_end
+            if pos % 4 != 0:
+                pos += 2
+            rel = f"{prefix}/{name}" if prefix else name
+            if attrib & 0x10:
+                walk_dir(eaddr - rom_base, rel)
+            else:
+                if esz == 0:
+                    entries[rel.lower()] = (rel, b"")
+                else:
+                    eoff = eaddr - rom_base
+                    if 0 <= eoff <= len(rom_data) and eoff + esz <= len(rom_data):
+                        entries[rel.lower()] = (rel, rom_data[eoff : eoff + esz])
+
+    for i in range(num_roots):
+        off = rdl_off + 4 + i * 8
+        if off + 8 > len(rom_data):
+            break
+        _hw, addr = struct.unpack_from("<II", rom_data, off)
+        walk_dir(addr - rom_base, "")
+
+    return entries
+
+
+def normalize_rel_path(raw: str) -> str:
+    s = raw.replace("\\", "/")
+    if len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] == "/":
+        s = s[3:]
+    s = s.strip("/")
+    parts = [p for p in s.split("/") if p and p != "."]
+    if any(p == ".." for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def parse_rpkg_or_zip(path: str) -> List[ArchiveEntry]:
+    with open(path, "rb") as f:
+        magic = f.read(4)
+
+    if magic[:2] == b"PK":
+        entries: List[ArchiveEntry] = []
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = normalize_rel_path(info.filename)
+                if not rel:
+                    continue
+                entries.append(ArchiveEntry(rel_orig=rel, rel_lower=rel.lower(), data=zf.read(info)))
+        return entries
+
+    entries = []
+    with open(path, "rb") as f:
+        hdr = f.read(16)
+        if len(hdr) != 16:
+            raise ValueError("Truncated RPKG header")
+        m0, m1, m2, m3 = struct.unpack("<4I", hdr)
+        if (m0, m1, m2) != (ord("R"), ord("P"), ord("K")) or m3 not in (ord("G"), ord("2")):
+            raise ValueError("Input is neither PKZIP nor RPKG/RPK2")
+        is_v1 = m3 == ord("G")
+        tail_need = 8 if is_v1 else 16
+        if len(f.read(tail_need)) != tail_need:
+            raise ValueError("Truncated RPKG header tail")
+
+        while True:
+            ehdr = f.read(24)
+            if not ehdr:
+                break
+            if len(ehdr) != 24:
+                raise ValueError("Truncated RPKG entry header")
+            _attrib, _mtime, path_len = struct.unpack("<QQQ", ehdr)
+            raw_path = f.read(path_len * 2)
+            if len(raw_path) != path_len * 2:
+                raise ValueError("Truncated RPKG entry path")
+            sz_raw = f.read(8)
+            if len(sz_raw) != 8:
+                raise ValueError("Truncated RPKG entry size")
+            (data_size,) = struct.unpack("<Q", sz_raw)
+            payload = f.read(data_size)
+            if len(payload) != data_size:
+                raise ValueError("Truncated RPKG entry payload")
+            path_str = raw_path.decode("utf-16le", errors="replace")
+            rel = normalize_rel_path(path_str)
+            if not rel:
+                continue
+            entries.append(ArchiveEntry(rel_orig=rel, rel_lower=rel.lower(), data=payload))
+    return entries
+
+
+def is_install_metadata_entry(rel_lower: str) -> bool:
+    if rel_lower.startswith("resource/versions/") or rel_lower.startswith("system/versions/"):
+        return True
+    if rel_lower in (
+        "resource/bootdata/languages.txt",
+        "system/bootdata/languages.txt",
+        "resource/apps/productinfo.ini",
+        "sys/bin/hal.dll",
+        "system/libs/hal.dll",
+    ):
+        return True
+    if (
+        rel_lower.startswith("system/install/series")
+        or rel_lower.startswith("system/install/uiq")
+        or rel_lower.startswith("system/install/dev")
+        or rel_lower.startswith("system/install/sonyericsson")
+    ):
+        return True
+    return False
+
+
+def has_truetype_glyph_tables(font_data: bytes) -> bool:
+    """Mirror EKA2L1 freetype_font_adapter.cpp::has_truetype_glyph_tables().
+
+    Compact Monotype ROM fonts (e.g. S60SC.ccc, S60TCHK.ccc) keep SFNT headers
+    with a glyf table, but compress loca/hmtx below the minimum TrueType size
+    expected by FreeType, causing EKA2L1 to reject them at boot.
+    """
+    if len(font_data) < 12:
+        return True
+    sfnt_ver = font_data[:4]
+    if sfnt_ver not in (b"\x00\x01\x00\x00", b"true"):
+        return True
+    num_tables = struct.unpack_from(">H", font_data, 4)[0]
+    if 12 + num_tables * 16 > len(font_data):
+        return True
+
+    tables: Dict[bytes, Tuple[int, int]] = {}
+    for i in range(num_tables):
+        tag, _csum, off, length = struct.unpack_from(">4sIII", font_data, 12 + i * 16)
+        tables[tag] = (off, length)
+
+    if b"glyf" not in tables:
+        return True
+    for req in (b"head", b"maxp", b"hhea", b"loca", b"hmtx"):
+        if req not in tables:
+            return False
+
+    head_off, head_len = tables[b"head"]
+    maxp_off, maxp_len = tables[b"maxp"]
+    hhea_off, hhea_len = tables[b"hhea"]
+    _loca_off, loca_len = tables[b"loca"]
+    _hmtx_off, hmtx_len = tables[b"hmtx"]
+
+    if head_len < 52 or head_off + 52 > len(font_data):
+        return False
+    if maxp_len < 6 or maxp_off + 6 > len(font_data):
+        return False
+    if hhea_len < 36 or hhea_off + 36 > len(font_data):
+        return False
+
+    index_to_loc_format = struct.unpack_from(">h", font_data, head_off + 50)[0]
+    num_glyphs = struct.unpack_from(">H", font_data, maxp_off + 4)[0]
+    num_hmetrics = struct.unpack_from(">H", font_data, hhea_off + 34)[0]
+
+    if num_hmetrics > num_glyphs:
+        return False
+
+    loca_needed = (num_glyphs + 1) * (2 if index_to_loc_format == 0 else 4)
+    if loca_len < loca_needed:
+        return False
+
+    hmtx_needed = num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2
+    if hmtx_len < hmtx_needed:
+        return False
+
+    return True
+
+
+def is_rejected_compact_font(rel_lower: str, data: bytes) -> bool:
+    if not rel_lower.startswith("resource/fonts/"):
+        return False
+    return not has_truetype_glyph_tables(data)
+
+
+def _bytepair_decompress(buf: bytes, max_out: int) -> bytes:
+    if not buf:
+        return b""
+    lut1 = list(range(256))
+    lut2 = [0] * 256
+    pos = 0
+    total_pair = buf[pos]
+    pos += 1
+    marker = -1
+
+    if total_pair:
+        if pos >= len(buf):
+            raise ValueError("BytePair truncated marker")
+        marker = buf[pos]
+        pos += 1
+        lut1[marker] = (~marker) & 0xFF
+        if total_pair < 32:
+            if pos + 3 * total_pair > len(buf):
+                raise ValueError("BytePair truncated short pair table")
+            for _ in range(total_pair):
+                b = buf[pos]
+                p1 = buf[pos + 1]
+                p2 = buf[pos + 2]
+                pos += 3
+                lut1[b] = p1
+                lut2[b] = p2
+        else:
+            if pos + 32 > len(buf):
+                raise ValueError("BytePair truncated bitmask")
+            mask = buf[pos : pos + 32]
+            pos += 32
+            rem = total_pair
+            for b in range(256):
+                if mask[b >> 3] & (1 << (b & 7)):
+                    if pos + 2 > len(buf):
+                        raise ValueError("BytePair truncated pair entry")
+                    lut1[b] = buf[pos]
+                    lut2[b] = buf[pos + 1]
+                    pos += 2
+                    rem -= 1
+            if rem != 0:
+                raise ValueError("BytePair bitmask count mismatch")
+
+    out = bytearray()
+    stack: List[int] = []
+    n = len(buf)
+    while pos < n and len(out) < max_out:
+        b = buf[pos]
+        pos += 1
+        if b == marker:
+            if pos >= n:
+                raise ValueError("BytePair truncated escaped byte")
+            out.append(buf[pos])
+            pos += 1
+            continue
+        p1 = lut1[b]
+        if p1 == b:
+            out.append(b)
+            continue
+        while True:
+            while p1 != b:
+                stack.append(lut2[b])
+                b = p1
+                p1 = lut1[b]
+            out.append(p1)
+            if len(out) >= max_out or not stack:
+                break
+            b = stack.pop()
+            p1 = lut1[b]
+    return bytes(out)
+
+
+def _read_bytepair_section(data: bytes, pos: int, expected_size: int) -> Tuple[bytes, int]:
+    if pos + 10 > len(data):
+        raise ValueError("Truncated BytePair index table header")
+    _size_of_data, _decompressed_size, num_pages = struct.unpack_from("<IIH", data, pos)
+    pos += 10
+    if pos + num_pages * 2 > len(data):
+        raise ValueError("Truncated BytePair page size table")
+    page_sizes = struct.unpack_from(f"<{num_pages}H", data, pos)
+    pos += num_pages * 2
+
+    out = bytearray()
+    remaining = expected_size
+    for psz in page_sizes:
+        if pos + psz > len(data):
+            raise ValueError("Truncated BytePair page payload")
+        page_raw = data[pos : pos + psz]
+        pos += psz
+        want = min(remaining, 4096)
+        dec = _bytepair_decompress(page_raw, want)
+        out.extend(dec)
+        remaining -= len(dec)
+    return bytes(out), pos
+
+
+def _checked_uid_crc(u1: int, u2: int, u3: int) -> int:
+    # Standard Symbian E32 checked UID CRC-CCITT over even/odd bytes.
+    raw = struct.pack("<III", u1, u2, u3)
+
+    def crc16_ccitt(bs: bytes) -> int:
+        crc = 0
+        for byte in bs:
+            crc ^= byte << 8
+            for _ in range(8):
+                if crc & 0x8000:
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+                else:
+                    crc = (crc << 1) & 0xFFFF
+        return crc
+
+    even_crc = crc16_ccitt(raw[0::2])
+    odd_crc = crc16_ccitt(raw[1::2])
+    return (odd_crc << 16) | even_crc
+
+
+def try_unwrap_bytepair_e32img(data: bytes) -> Optional[bytes]:
+    if len(data) < 128:
+        return None
+    if data[16:20] != E32IMG_SIGNATURE:
+        return None
+    u1, u2, u3, check = struct.unpack_from("<IIII", data, 0)
+    if _checked_uid_crc(u1, u2, u3) != check:
+        return None
+    (comp_type,) = struct.unpack_from("<I", data, 28)
+    if comp_type != E32_COMPRESS_BYTEPAIR:
+        return None
+    (flags,) = struct.unpack_from("<I", data, 44)
+    header_format = (flags >> 24) & 0xF
+    if header_format == 0:
+        return None
+    (code_size,) = struct.unpack_from("<I", data, 48)
+    (code_offset,) = struct.unpack_from("<I", data, 100)
+    (uncompressed_size,) = struct.unpack_from("<I", data, 124)
+
+    if code_offset < 128 or code_offset >= len(data):
+        return None
+    if code_size > uncompressed_size or uncompressed_size > 64 * 1024 * 1024:
+        return None
+
+    try:
+        code_bytes, pos = _read_bytepair_section(data, code_offset, code_size)
+        rest_expected = uncompressed_size - code_size
+        if rest_expected > 0:
+            rest_bytes, pos = _read_bytepair_section(data, pos, rest_expected)
+        else:
+            rest_bytes = b""
+    except ValueError:
+        return None
+
+    if len(code_bytes) != code_size or len(rest_bytes) != (uncompressed_size - code_size):
+        return None
+
+    header = bytearray(data[:code_offset])
+    struct.pack_into("<I", header, 28, 0)  # compression_type = 0 (uncompressed)
+    return bytes(header) + code_bytes + rest_bytes
+
+
+def is_safe_prune_t2(rel_lower: str) -> bool:
+    """Optional --prune=safe (T2) filter removing non-game OEM media & help bloat."""
+    if is_install_metadata_entry(rel_lower):
+        return False
+    protected_prefixes = (
+        "sys/bin/",
+        "system/libs/",
+        "system/programs/",
+        "resource/fonts/",
+        "resource/versions/",
+        "resource/bootdata/",
+        "private/10003a3f/",
+        "private/10202be9/",
+        "private/10205054/",
+        "private/10009d8f/",
+        "resource/apps/",
+        "resource/skins/",
+    )
+    if rel_lower.startswith(protected_prefixes):
+        return False
+
+    prune_prefixes = (
+        "data/sounds/",
+        "data/videos/",
+        "data/images/",
+        "data/others/",
+        "resource/help/",
+        "resource/xhtml/",
+        "resource/java/",
+        "resource/messaging/",
+        "private/102072c4/",
+    )
+    if rel_lower.startswith(prune_prefixes):
+        return True
+    return False
+
+
+def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
+    """Order entries so boot-hot files pack tightly at offset 0 of the ROFS ZIP."""
+    p = entry.rel_lower
+
+    # Tier 0: install_rpkg device identification metadata (fits inside Block 0).
+    if is_install_metadata_entry(p):
+        return (0, 0, p)
+
+    # Tier 1: core Symbian server boot registries & databases.
+    if p.startswith((
+        "private/10202be9/",
+        "private/10205054/",
+        "private/10003a3f/",
+        "private/10009d8f/",
+        "private/10003b20/",
+        "private/10207114/",
+        "resource/bootdata/",
+        "system/data/",
+    )):
+        return (1, 0, p)
+
+    # Tier 2: active fonts (smaller Latin TTFs first, larger CJK font immediately after).
+    if p.startswith("resource/fonts/"):
+        return (2, len(entry.data), p)
+
+    # Tier 3: core UI / Avkon / Eikon / Skins / CharConv / default language resources.
+    if p.startswith((
+        "resource/skins/",
+        "resource/charconv/",
+        "resource/plugins/",
+        "resource/errors/",
+    )) or (
+        p.startswith("resource/")
+        and p.endswith((".rsc", ".r01", ".r31", ".r158", ".r159", ".mbm", ".mif"))
+        and not p.startswith(("resource/help/", "resource/java/", "resource/messaging/", "resource/xhtml/"))
+    ):
+        return (3, 0, p)
+
+    # Tier 4: ROFS executables and DLLs (imported dynamically or statically on S60v5).
+    if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
+        return (4, 0, p)
+
+    # Tier 6: cold OEM media, help, Java midlets, browser/messaging assets pushed to the tail.
+    if p.startswith((
+        "data/",
+        "resource/help/",
+        "resource/java/",
+        "resource/messaging/",
+        "resource/xhtml/",
+        "private/102072c4/",
+    )) or p.endswith((".mp4", ".3gp", ".aac", ".mp3", ".mid", ".wav", ".amr", ".swf", ".jpg", ".jpeg", ".png")):
+        return (6, 0, p)
+
+    # Tier 5: remaining private/ and resource/ files.
+    return (5, 0, p)
+
+
+def _deflate_size(data: bytes, level: int) -> int:
+    co = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return len(co.compress(data) + co.flush())
+
+
+def repack_firmware(
+    rom_path: str,
+    rpkg_path: str,
+    out_rofs_path: str,
+    out_rom_path: Optional[str] = None,
+    gzip_rom: bool = False,
+    unwrap_bytepair: bool = False,
+    prune_mode: str = "none",
+    keep_rejected_fonts: bool = False,
+    level: int = 6,
+) -> Dict[str, object]:
+    rom_data = read_rom_bytes(rom_path)
+    rom_entries = parse_rom_entries(rom_data)
+    raw_entries = parse_rpkg_or_zip(rpkg_path)
+
+    # Deduplicate case-insensitively inside input archive (last entry wins, matching EKA2L1).
+    dedup_input: Dict[str, ArchiveEntry] = {}
+    for ent in raw_entries:
+        dedup_input[ent.rel_lower] = ent
+
+    kept: List[ArchiveEntry] = []
+    dropped_rom_dup_count = 0
+    dropped_rom_dup_bytes = 0
+    dropped_fonts: List[Tuple[str, int]] = []
+    pruned_t2_count = 0
+    pruned_t2_bytes = 0
+    unwrapped_count = 0
+    unwrapped_deflate_saved = 0
+
+    for ent in dedup_input.values():
+        if not is_install_metadata_entry(ent.rel_lower):
+            rom_match = rom_entries.get(ent.rel_lower)
+            if rom_match is not None and rom_match[1] == ent.data:
+                dropped_rom_dup_count += 1
+                dropped_rom_dup_bytes += len(ent.data)
+                continue
+
+        if not keep_rejected_fonts and is_rejected_compact_font(ent.rel_lower, ent.data):
+            dropped_fonts.append((ent.rel_orig, len(ent.data)))
+            continue
+
+        if prune_mode == "safe" and is_safe_prune_t2(ent.rel_lower):
+            pruned_t2_count += 1
+            pruned_t2_bytes += len(ent.data)
+            continue
+
+        payload = ent.data
+        if unwrap_bytepair:
+            unwrapped = try_unwrap_bytepair_e32img(payload)
+            if unwrapped is not None:
+                orig_def = _deflate_size(payload, level)
+                new_def = _deflate_size(unwrapped, level)
+                if new_def < orig_def:
+                    unwrapped_count += 1
+                    unwrapped_deflate_saved += orig_def - new_def
+                    payload = unwrapped
+
+        kept.append(ArchiveEntry(rel_orig=ent.rel_orig, rel_lower=ent.rel_lower, data=payload))
+
+    kept.sort(key=boot_locality_sort_key)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_rofs_path)), exist_ok=True)
+    tier_end_offsets: Dict[int, int] = {}
+    stored_count = 0
+    deflated_count = 0
+
+    with zipfile.ZipFile(out_rofs_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
+        for ent in kept:
+            tier = boot_locality_sort_key(ent)[0]
+            info = zipfile.ZipInfo(filename=ent.rel_orig, date_time=ZIP_FIXED_DATE_TIME)
+            info.external_attr = 0o100644 << 16
+            if len(ent.data) == 0 or _deflate_size(ent.data, level) >= len(ent.data):
+                info.compress_type = zipfile.ZIP_STORED
+                stored_count += 1
+                zf.writestr(info, ent.data, compress_type=zipfile.ZIP_STORED)
+            else:
+                info.compress_type = zipfile.ZIP_DEFLATED
+                deflated_count += 1
+                zf.writestr(info, ent.data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=level)
+            tier_end_offsets[tier] = zf.fp.tell()
+
+    out_rofs_size = os.path.getsize(out_rofs_path)
+    out_rom_size: Optional[int] = None
+    out_rom_sha256: Optional[str] = None
+
+    if out_rom_path:
+        os.makedirs(os.path.dirname(os.path.abspath(out_rom_path)), exist_ok=True)
+        if gzip_rom:
+            with open(out_rom_path, "wb") as raw_out:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=level, mtime=0) as gz:
+                    gz.write(rom_data)
+        else:
+            with open(out_rom_path, "wb") as raw_out:
+                raw_out.write(rom_data)
+        out_rom_size = os.path.getsize(out_rom_path)
+        with open(out_rom_path, "rb") as rf:
+            out_rom_sha256 = hashlib.sha256(rf.read()).hexdigest()
+
+    with open(out_rofs_path, "rb") as rf:
+        out_rofs_sha256 = hashlib.sha256(rf.read()).hexdigest()
+
+    return {
+        "inputRomBytes": len(rom_data),
+        "inputRpkgBytes": os.path.getsize(rpkg_path),
+        "inputEntries": len(dedup_input),
+        "romEntries": len(rom_entries),
+        "droppedRomDuplicates": dropped_rom_dup_count,
+        "droppedRomDuplicateBytes": dropped_rom_dup_bytes,
+        "droppedRejectedFonts": [{"path": p, "bytes": b} for p, b in dropped_fonts],
+        "prunedT2Entries": pruned_t2_count,
+        "prunedT2Bytes": pruned_t2_bytes,
+        "unwrappedBytePairImages": unwrapped_count,
+        "unwrappedDeflateSavedBytes": unwrapped_deflate_saved,
+        "outputEntries": len(kept),
+        "outputStoredEntries": stored_count,
+        "outputDeflatedEntries": deflated_count,
+        "outputRofsBytes": out_rofs_size,
+        "outputRofsSha256": out_rofs_sha256,
+        "outputRomBytes": out_rom_size,
+        "outputRomSha256": out_rom_sha256,
+        "tierEndOffsets": tier_end_offsets,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Repack Symbian (SYM.ROM, RPKG) into slim ROFS ZIP + optional gzip ROM.")
+    parser.add_argument("--rom", required=True, help="Input SYM.ROM path (raw or gzipped)")
+    parser.add_argument("--rpkg", required=True, help="Input RPKG/RPK2 or ROFS ZIP path")
+    parser.add_argument("--out-rofs", required=True, help="Output ROFS ZIP path")
+    parser.add_argument("--out-rom", help="Optional output SYM.ROM path")
+    parser.add_argument("--gzip-rom", action="store_true", help="Gzip-compress --out-rom (requires --out-rom)")
+    parser.add_argument("--unwrap-bytepair", action="store_true", help="Unwrap BytePair E32Images when smaller under DEFLATE")
+    parser.add_argument("--prune", choices=("none", "safe"), default="none", help="Pruning mode: none (lossless) or safe (T2 OEM media/help)")
+    parser.add_argument("--keep-rejected-fonts", action="store_true", help="Keep compact .ccc fonts rejected by EKA2L1 FreeType")
+    parser.add_argument("--level", type=int, default=6, choices=range(1, 10), help="DEFLATE/gzip compression level (1-9, default 6)")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
+
+    args = parser.parse_args(argv)
+    if args.gzip_rom and not args.out_rom:
+        parser.error("--gzip-rom requires --out-rom")
+
+    stats = repack_firmware(
+        rom_path=args.rom,
+        rpkg_path=args.rpkg,
+        out_rofs_path=args.out_rofs,
+        out_rom_path=args.out_rom,
+        gzip_rom=args.gzip_rom,
+        unwrap_bytepair=args.unwrap_bytepair,
+        prune_mode=args.prune,
+        keep_rejected_fonts=args.keep_rejected_fonts,
+        level=args.level,
+    )
+
+    if args.json:
+        print(json.dumps(stats, indent=2, sort_keys=True))
+    else:
+        print(f"Input ROM:   {stats['inputRomBytes'] / 1048576:.2f} MiB ({stats['romEntries']} files)")
+        print(f"Input RPKG:  {stats['inputRpkgBytes'] / 1048576:.2f} MiB ({stats['inputEntries']} files)")
+        print(f"Dedup ROM:   -{stats['droppedRomDuplicates']} files (-{stats['droppedRomDuplicateBytes'] / 1048576:.2f} MiB raw)")
+        if stats["droppedRejectedFonts"]:
+            names = ", ".join(f"{x['path']} ({x['bytes'] / 1048576:.2f} MiB)" for x in stats["droppedRejectedFonts"])
+            print(f"Drop fonts:  {names}")
+        if stats["prunedT2Entries"]:
+            print(f"Prune T2:    -{stats['prunedT2Entries']} files (-{stats['prunedT2Bytes'] / 1048576:.2f} MiB raw)")
+        if stats["unwrappedBytePairImages"]:
+            print(f"Unwrap BP:   {stats['unwrappedBytePairImages']} images (-{stats['unwrappedDeflateSavedBytes'] / 1048576:.2f} MiB deflated)")
+        print(f"Output ROFS: {stats['outputRofsBytes'] / 1048576:.2f} MiB ({stats['outputEntries']} files: {stats['outputDeflatedEntries']} deflate, {stats['outputStoredEntries']} store) sha256={stats['outputRofsSha256'][:16]}...")
+        if stats["outputRomBytes"] is not None:
+            print(f"Output ROM:  {stats['outputRomBytes'] / 1048576:.2f} MiB sha256={stats['outputRomSha256'][:16]}...")
+        tiers = ", ".join(f"T{k}@{v / 1048576:.2f}MiB" for k, v in sorted(stats["tierEndOffsets"].items()))
+        print(f"Tier layout: {tiers}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
