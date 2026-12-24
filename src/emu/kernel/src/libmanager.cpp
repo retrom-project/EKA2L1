@@ -1453,6 +1453,19 @@ namespace eka2l1::hle {
         }
     }
 
+    void lib_manager::rebuild_svc_cache() {
+        slow_svc_table_.fill(nullptr);
+        fast_svc_table_.fill(nullptr);
+        for (const auto &entry : svc_funcs_) {
+            const sid num = entry.first;
+            if (num < slow_svc_table_.size()) {
+                slow_svc_table_[num] = &entry.second;
+            } else if ((num & 0xFF800000u) == 0x00800000u && (num & 0x007FFFFFu) < fast_svc_table_.size()) {
+                fast_svc_table_[num & 0x3Fu] = &entry.second;
+            }
+        }
+    }
+
     bool lib_manager::call_svc(sid svcnum) {
         // Lock the kernel so SVC call can operate in safety
         kern_->lock();
@@ -1465,16 +1478,27 @@ namespace eka2l1::hle {
             return true;
         }
 
-        auto res = svc_funcs_.find(svcnum);
-
-        if (res == svc_funcs_.end()) {
-            LOG_ERROR(KERNEL, "Unimplement system call: 0x{:X}!", svcnum);
-
-            kern_->unlock();
-            return false;
+        const epoc_import_func *func_ptr = nullptr;
+        if (svcnum < slow_svc_table_.size()) {
+            func_ptr = slow_svc_table_[svcnum];
+        } else if ((svcnum & 0xFF800000u) == 0x00800000u && (svcnum & 0x007FFFFFu) < fast_svc_table_.size()) {
+            func_ptr = fast_svc_table_[svcnum & 0x3Fu];
         }
 
-        const epoc_import_func &func = res->second;
+        if (!func_ptr) {
+            auto res = svc_funcs_.find(svcnum);
+
+            if (res == svc_funcs_.end()) {
+                LOG_ERROR(KERNEL, "Unimplement system call: 0x{:X}!", svcnum);
+
+                kern_->unlock();
+                return false;
+            }
+
+            func_ptr = &res->second;
+        }
+
+        const epoc_import_func &func = *func_ptr;
 
         if (kern_->get_config()->log_svc) {
             LOG_TRACE(KERNEL, "Calling SVC 0x{:x} {}", svcnum, func.name);

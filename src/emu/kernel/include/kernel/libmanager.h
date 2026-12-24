@@ -27,6 +27,7 @@
 #include <kernel/common.h>
 #include <mem/ptr.h>
 
+#include <array>
 #include <functional>
 #include <map>
 #include <memory>
@@ -168,7 +169,11 @@ namespace eka2l1 {
 
         public:
             std::unordered_map<sid, epoc_import_func> svc_funcs_;
+            std::array<const epoc_import_func *, 512> slow_svc_table_ {};
+            std::array<const epoc_import_func *, 64> fast_svc_table_ {};
             std::vector<guest_path> search_paths;
+
+            void rebuild_svc_cache();
 
             explicit lib_manager(kernel_system *kern, io_system *ios, memory_system *mems);
             ~lib_manager();

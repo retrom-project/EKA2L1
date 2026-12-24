@@ -232,20 +232,33 @@ namespace eka2l1::arm {
                 std::unique_ptr<instruction[]> entries;
                 std::unique_ptr<arm_op[]> arm_ops;
                 std::vector<word_loop> loops;
+                std::vector<arm_lut_loop> arm_lut_loops;
                 std::unique_ptr<thumb::op[]> thumb_ops;
                 std::vector<thumb::lut_loop_desc> thumb_loops;
             };
+            static constexpr std::uint32_t FTLB_BITS = 12;
+            static constexpr std::uint32_t FTLB_COUNT = 1u << FTLB_BITS;
+            static constexpr std::uint32_t FTLB_MASK = FTLB_COUNT - 1u;
+            [[gnu::always_inline]] static constexpr std::size_t tlb_idx(std::uint32_t addr) {
+                return ((addr >> 12) ^ (addr >> 24)) & FTLB_MASK;
+            }
             struct fast_tlb_entry {
                 std::uint32_t read_addr { r12l1::TLB_INVALID_ADDR };
                 std::uint32_t write_addr { r12l1::TLB_INVALID_ADDR };
                 std::uintptr_t host_bias {};
+#if UINTPTR_MAX <= 0xffffffffu
                 std::uint32_t pad {};
+#endif
+            };
+            struct exec_tlb_entry {
+                std::uint32_t execute_addr { r12l1::TLB_INVALID_ADDR };
+                std::uint8_t* host_base {};
             };
             std::unordered_map<std::uint64_t, code_page> pages_;
-            std::array<code_page*, 512> recent_ {};
+            std::array<code_page*, 2048> recent_ {};
             thread_context state_ {};
-            r12l1::tlb tlb_ { 12 };
-            fast_tlb_entry ftlb_[r12l1::TLB_ENTRY_COUNT] {};
+            fast_tlb_entry ftlb_[FTLB_COUNT] {};
+            exec_tlb_entry etlb_[FTLB_COUNT] {};
             exclusive_monitor* monitor_;
             std::uint32_t asid_ {}, retired_ {};
             bool tagged_ {};
@@ -259,14 +272,17 @@ namespace eka2l1::arm {
 
             template <typename U, typename Callback>
             U access(address addr, U value, Callback& callback, bool write, bool code = false) {
-                auto& entry = tlb_.entries[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
-                const auto tag = code ? entry.execute_addr : write ? entry.write_addr : entry.read_addr;
-                const auto offset = addr & 4095;
-                if (tag == (addr & ~4095u) && offset <= 4096 - sizeof(U)) {
+                const auto idx = tlb_idx(addr);
+                const auto page = addr & ~4095u;
+                const auto offset = addr & 4095u;
+                const auto tag = code ? etlb_[idx].execute_addr : write ? ftlb_[idx].write_addr : ftlb_[idx].read_addr;
+                if (tag == page && offset <= 4096 - sizeof(U)) {
+                    auto* p = code ? (etlb_[idx].host_base + offset)
+                                   : reinterpret_cast<std::uint8_t*>(ftlb_[idx].host_bias + static_cast<std::uintptr_t>(addr));
                     if (write)
-                        std::memcpy(entry.host_base + offset, &value, sizeof(U));
+                        std::memcpy(p, &value, sizeof(U));
                     else
-                        std::memcpy(&value, entry.host_base + offset, sizeof(U));
+                        std::memcpy(&value, p, sizeof(U));
                 } else if (!callback(addr, &value)
                     && exception_handler(
                         write ? exception_type_access_violation_write : exception_type_access_violation_read, addr)) {
@@ -323,7 +339,7 @@ namespace eka2l1::arm {
             }
 
             unsigned page_slot(std::uint32_t page, bool thumb) const {
-                return ((page * 0x9e3779b9u) >> 23) ^ ((asid_ * 31u + thumb) & 511);
+                return ((page * 0x9e3779b9u) >> 21) ^ ((asid_ * 31u + thumb) & 2047);
             }
 
             code_page& lookup_page(std::uint32_t page, bool thumb) {
@@ -333,7 +349,7 @@ namespace eka2l1::arm {
                     return *recent;
                 auto found = pages_.find(key);
                 if (found == pages_.end()) {
-                    if (pages_.size() == 512) {
+                    if (pages_.size() == 2048) {
                         recent_.fill(nullptr);
                         pages_.clear();
                     }
@@ -388,9 +404,11 @@ namespace eka2l1::arm {
                     if (!(state_.cpsr & 0x200)) {
                         if (!thumb && !(pc & 3u)) {
                             const auto page = pc & ~4095u;
-                            const auto& te = tlb_.entries[(pc >> 12) & r12l1::TLB_ENTRY_MASK];
-                            if (te.execute_addr == page && ((pc + 7u) & ~4095u) == te.read_addr) {
-                                const auto* p = te.host_base + (pc & 4095u);
+                            const auto idx = tlb_idx(pc);
+                            const auto& ee = etlb_[idx];
+                            const auto& fe = ftlb_[idx];
+                            if (ee.execute_addr == page && ((pc + 7u) & ~4095u) == fe.read_addr) {
+                                const auto* p = ee.host_base + (pc & 4095u);
                                 std::uint32_t insn, target;
                                 std::memcpy(&insn, p, 4);
                                 if (insn == 0xe51ff004u) {
@@ -442,28 +460,40 @@ namespace eka2l1::arm {
             }
             void imb_range(address, std::size_t) override { clear_instruction_cache(); }
             void flush_tlb() override {
-                tlb_.flush();
                 for (auto& e : ftlb_) {
                     e.read_addr = r12l1::TLB_INVALID_ADDR;
                     e.write_addr = r12l1::TLB_INVALID_ADDR;
                     e.host_bias = 0;
                 }
+                for (auto& e : etlb_) {
+                    e.execute_addr = r12l1::TLB_INVALID_ADDR;
+                    e.host_base = nullptr;
+                }
             }
             void set_tlb_page(address addr, std::uint8_t* ptr, prot perm) override {
-                tlb_.add(addr, ptr, perm);
-                const std::size_t idx = (addr >> 12) & r12l1::TLB_ENTRY_MASK;
+                const std::size_t idx = tlb_idx(addr);
                 const auto normed = addr & ~4095u;
+                auto* const base = ptr - (addr & 4095u);
                 auto& fe = ftlb_[idx];
                 fe.read_addr = (perm & prot_read) ? normed : r12l1::TLB_INVALID_ADDR;
                 fe.write_addr = (perm & prot_write) ? normed : r12l1::TLB_INVALID_ADDR;
-                fe.host_bias = reinterpret_cast<std::uintptr_t>(ptr - (addr & 4095u)) - static_cast<std::uintptr_t>(normed);
+                fe.host_bias = reinterpret_cast<std::uintptr_t>(base) - static_cast<std::uintptr_t>(normed);
+                auto& ee = etlb_[idx];
+                ee.execute_addr = (perm & prot_exec) ? normed : r12l1::TLB_INVALID_ADDR;
+                ee.host_base = base;
             }
             void dirty_tlb_page(address addr) override {
-                tlb_.make_dirty(addr);
-                const std::size_t idx = (addr >> 12) & r12l1::TLB_ENTRY_MASK;
+                const std::size_t idx = tlb_idx(addr);
+                const auto normed = addr & ~4095u;
                 auto& fe = ftlb_[idx];
-                fe.read_addr = tlb_.entries[idx].read_addr;
-                fe.write_addr = tlb_.entries[idx].write_addr;
+                auto& ee = etlb_[idx];
+                if (fe.read_addr == normed || fe.write_addr == normed || ee.execute_addr == normed) {
+                    fe.read_addr = r12l1::TLB_INVALID_ADDR;
+                    fe.write_addr = r12l1::TLB_INVALID_ADDR;
+                    fe.host_bias = 0;
+                    ee.execute_addr = r12l1::TLB_INVALID_ADDR;
+                    ee.host_base = nullptr;
+                }
             }
             bool should_clear_old_memory_map() const override { return false; }
             std::uint32_t get_num_instruction_executed() override { return retired_; }
@@ -488,14 +518,14 @@ namespace eka2l1::arm {
         static void prescale_arm_op(arm_op& op) {
             using enum arm_code;
             switch (op.code) {
-            case other: case data: case hint: case dual_multiply: case vfp_math:
-            case word_loop_entry: case branch: case branch_local: case call: case call_local:
+            case other: case data: case hint: case dual_multiply: case vfp_math: case vfp_fmstat:
+            case word_loop_entry: case lut_loop_entry: case branch: case branch_local: case call: case call_local:
             case page_end: case widen_integer: case ldr_pc_literal:
                 break;
-            case mov_i: case ldr_pc_rel: case vmov_from: case vmov_to:
+            case mov_i: case movs_i: case ldr_pc_rel: case add_pc_imm: case mov_pc: case vmov_from: case vmov_to:
                 op.d <<= 2;
                 break;
-            case write_flags: case bx: case blx: case ldr_pc_table:
+            case write_flags: case bx: case blx: case ldr_pc_table: case mov_pc_r:
                 op.b <<= 2;
                 break;
             case vfp_load: case vfp_store: case ldm: case stm: case ldr_pc_reg: case ldr_pc_post:
@@ -505,7 +535,10 @@ namespace eka2l1::arm {
             case mov_lsl: case mov_lsr: case movs_lsr: case movs_lsr_branch: case mov_asr: case clz:
                 op.d <<= 2; op.b <<= 2;
                 break;
-            case cmp_r: case cmp_branch: case tst_r:
+            case mov_reg_shift:
+                op.d <<= 2; op.b <<= 2; op.value <<= 2;
+                break;
+            case cmp_r: case cmp_branch: case cmp_asr: case tst_r: case sub_pc_lsl:
                 op.a <<= 2; op.b <<= 2;
                 break;
             case add_i: case sub_i: case rsb_i: case rsbs_i: case subs_i: case subs_i_branch:
@@ -515,10 +548,12 @@ namespace eka2l1::arm {
             case ldr_pre: case str_pre: case ldrb_pre: case strb_pre:
             case ldr_post: case str_post: case ldrb_post: case strb_post:
             case ldrh: case ldrsh: case ldrsb: case strh:
+            case ldrd: case strd: case ldrex:
             case vmov_pair_from: case vmov_pair_to:
                 op.d <<= 2; op.a <<= 2;
                 break;
             case mla: case smull: case umull: case str_pair:
+            case orr_reg_shift: case alu_reg_shift:
                 op.d <<= 2; op.a <<= 2; op.b <<= 2; op.value <<= 2;
                 break;
             default:
@@ -532,7 +567,7 @@ namespace eka2l1::arm {
             auto base = start & ~4095u;
             auto* slot_ptr = &lookup_page(base >> 12, false);
             if (!slot_ptr->arm_ops) {
-                auto& entry = tlb_.entries[(base >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = etlb_[tlb_idx(base)];
                 if (entry.execute_addr != base)
                     return;
                 slot_ptr->arm_ops = std::make_unique_for_overwrite<arm_op[]>(1025);
@@ -551,6 +586,15 @@ namespace eka2l1::arm {
                             slot_ptr->arm_ops[start].cond = 16;
                             slot_ptr->arm_ops[start].value = static_cast<unsigned>(slot_ptr->loops.size());
                             slot_ptr->loops.push_back(*loop);
+                        } else if (branch.cond == 1 && branch.value == static_cast<std::uint32_t>(-12)) {
+                            if (auto lut = analyze_arm_lut_loop(slot_ptr->arm_ops.get() + start)) {
+                                lut->first_prescaled = slot_ptr->arm_ops[start];
+                                prescale_arm_op(lut->first_prescaled);
+                                slot_ptr->arm_ops[start].code = arm_code::lut_loop_entry;
+                                slot_ptr->arm_ops[start].cond = 17;
+                                slot_ptr->arm_ops[start].value = static_cast<unsigned>(slot_ptr->arm_lut_loops.size());
+                                slot_ptr->arm_lut_loops.push_back(*lut);
+                            }
                         }
                     }
                 }
@@ -584,13 +628,13 @@ namespace eka2l1::arm {
             auto flags = state_.cpsr;
             std::uint32_t jump_target = 0;
             auto ptr = [ftlb](unsigned addr, unsigned size, bool write) -> std::uint8_t* {
-                const auto& entry = ftlb[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = ftlb[tlb_idx(addr)];
                 if (((addr + (size - 1)) & ~4095u) != (write ? entry.write_addr : entry.read_addr))
                     return nullptr;
                 return reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(addr));
             };
             auto transfer = [ftlb]<bool write, bool byte>(unsigned addr, std::uint32_t& value) {
-                const auto& entry = ftlb[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = ftlb[tlb_idx(addr)];
                 constexpr unsigned sz = byte ? 1 : 4;
                 if (((addr + (sz - 1)) & ~4095u) != (write ? entry.write_addr : entry.read_addr))
                     return false;
@@ -607,14 +651,15 @@ namespace eka2l1::arm {
             };
             const auto halfword = [ftlb, regs_b]<arm_code Code>(const arm_op& op) {
                 using enum arm_code;
-                constexpr bool indexed = Code == ldrh_index || Code == ldrsh_index || Code == strh_index;
+                constexpr bool indexed = Code == ldrh_index || Code == ldrsh_index || Code == ldrsb_index || Code == strh_index;
                 constexpr bool store = Code == strh || Code == strh_index;
-                constexpr bool sbyte = Code == ldrsb;
+                constexpr bool sbyte = Code == ldrsb || Code == ldrsb_index;
                 constexpr unsigned width = sbyte ? 1 : 2;
                 const auto address = *reinterpret_cast<std::uint32_t*>(regs_b + op.a);
-                const auto updated = address + (indexed ? *reinterpret_cast<std::uint32_t*>(regs_b + op.b) : op.value);
-                const auto eff = !indexed && (op.flags & 1) ? address : updated;
-                const auto& entry = ftlb[(eff >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto delta = indexed ? *reinterpret_cast<std::uint32_t*>(regs_b + op.b) : op.value;
+                const auto updated = (indexed && (op.flags & 4u)) ? (address - delta) : (address + delta);
+                const auto eff = (op.flags & 1u) ? address : updated;
+                const auto& entry = ftlb[tlb_idx(eff)];
                 if (((eff + (width - 1)) & ~4095u) != (store ? entry.write_addr : entry.read_addr))
                     return false;
                 auto* p = reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(eff));
@@ -629,9 +674,21 @@ namespace eka2l1::arm {
                     std::memcpy(&value, p, sizeof(value));
                     dest = (Code == ldrsh || Code == ldrsh_index) ? static_cast<std::int16_t>(value) : value;
                 }
-                if (!indexed && (op.flags & 2))
+                if (op.flags & 2u)
                     *reinterpret_cast<std::uint32_t*>(regs_b + op.a) = updated;
                 return true;
+            };
+            auto reg_shift = [](std::uint32_t v, unsigned st, unsigned n) -> std::uint32_t {
+                switch (st) {
+                case 0:
+                    return n < 32 ? (v << n) : 0u;
+                case 1:
+                    return n < 32 ? (v >> n) : 0u;
+                case 2:
+                    return static_cast<std::uint32_t>(static_cast<std::int32_t>(v) >> (n < 32 ? n : 31u));
+                default:
+                    return std::rotr(v, static_cast<int>(n & 31u));
+                }
             };
             const auto multiply_long = [regs_b](const arm_op& op) {
                 const auto left = static_cast<std::int32_t>(*reinterpret_cast<std::uint32_t*>(regs_b + op.b));
@@ -698,7 +755,7 @@ namespace eka2l1::arm {
             while (remaining) {
                 const auto* decoded = cur;
                 if (decoded->cond != 14) [[unlikely]] {
-                    if (decoded->code == arm_code::word_loop_entry) {
+                    if (decoded->cond == 16) {
                         const auto& loop = slot_ptr->loops[decoded->value];
                         if (const auto iterations = run_word_loop(loop, regs, remaining, ptr)) {
                             const auto left = regs[loop.reverse_compare ? loop.limit : loop.counter];
@@ -710,6 +767,86 @@ namespace eka2l1::arm {
                             continue;
                         }
                         decoded = &loop.first_prescaled;
+                    } else if (decoded->cond == 17) {
+                        const auto& desc = slot_ptr->arm_lut_loops[decoded->value];
+                        const auto cnt = regs[desc.r_cnt];
+                        if (remaining >= 52 && cnt >= 4) {
+                            const auto src_addr = regs[desc.r_src];
+                            const auto dst_addr = regs[desc.r_dst];
+                            const auto lut0_addr = regs[desc.r_lut0];
+                            const auto lut1_addr = regs[desc.r_lut1];
+                            const auto& s_e = ftlb[tlb_idx(src_addr)];
+                            const auto& d_e = ftlb[tlb_idx(dst_addr)];
+                            auto resolve_lut = [&](std::uint32_t addr, std::uint32_t span) -> const std::uint8_t* {
+                                const auto p0 = addr & ~4095u;
+                                const auto& e0 = ftlb[tlb_idx(addr)];
+                                if (e0.read_addr != p0)
+                                    return nullptr;
+                                const auto base0 = e0.host_bias + static_cast<std::uintptr_t>(addr);
+                                if (((addr + span - 1) & ~4095u) == p0)
+                                    return reinterpret_cast<const std::uint8_t*>(base0);
+                                const auto p1 = p0 + 4096u;
+                                const auto& e1 = ftlb[tlb_idx(p1)];
+                                if (e1.read_addr == p1 && e1.host_bias == e0.host_bias)
+                                    return reinterpret_cast<const std::uint8_t*>(base0);
+                                return nullptr;
+                            };
+                            const auto* lut0_p = resolve_lut(lut0_addr, 512u);
+                            const auto* lut1_p = resolve_lut(lut1_addr, 1024u);
+                            if (lut0_p && lut1_p && s_e.read_addr == (src_addr & ~4095u)
+                                && d_e.write_addr == (dst_addr & ~4095u)) {
+                                const unsigned max_s = (4096u - (src_addr & 4095u)) >> 1;
+                                const unsigned max_d = (4096u - (dst_addr & 4095u)) >> 2;
+                                const unsigned n = std::min({ remaining / 13u, cnt, max_s, max_d });
+                                if (n >= 4) {
+                                    const auto src_h = s_e.host_bias + static_cast<std::uintptr_t>(src_addr);
+                                    const auto dst_h = d_e.host_bias + static_cast<std::uintptr_t>(dst_addr);
+                                    const auto l0_h = reinterpret_cast<std::uintptr_t>(lut0_p);
+                                    const auto l1_h = reinterpret_cast<std::uintptr_t>(lut1_p);
+                                    const auto dst_end = dst_h + 4u * n;
+                                    const bool alias = (dst_h < src_h + 2u * n && src_h < dst_end)
+                                        || (dst_h < l0_h + 512u && l0_h < dst_end)
+                                        || (dst_h < l1_h + 1024u && l1_h < dst_end);
+                                    if (!alias) {
+                                        const auto* sp = reinterpret_cast<const std::uint8_t*>(src_h);
+                                        auto* dp = reinterpret_cast<std::uint8_t*>(dst_h);
+                                        std::uint32_t prev = regs[desc.r_prev];
+                                        std::uint32_t out = regs[desc.r_out];
+                                        std::uint32_t lo_reg = regs[desc.r_lo];
+                                        std::uint32_t px = 0;
+                                        for (unsigned k = 0; k < n; ++k, sp += 2, dp += 4) {
+                                            std::uint16_t raw;
+                                            std::memcpy(&raw, sp, 2);
+                                            px = raw;
+                                            if (px != prev) {
+                                                std::uint16_t l0;
+                                                std::uint32_t l1;
+                                                std::memcpy(&l0, lut0_p + ((px & 0xffu) << 1), 2);
+                                                std::memcpy(&l1, lut1_p + ((px >> 8) << 2), 4);
+                                                lo_reg = l0;
+                                                out = l1 | l0;
+                                                prev = px;
+                                            }
+                                            std::memcpy(dp, &out, 4);
+                                        }
+                                        regs[desc.r_src] = src_addr + 2u * n;
+                                        regs[desc.r_dst] = dst_addr + 4u * n;
+                                        const std::uint32_t new_cnt = cnt - n;
+                                        regs[desc.r_cnt] = new_cnt;
+                                        regs[desc.r_px] = px;
+                                        regs[desc.r_prev] = prev;
+                                        regs[desc.r_lo] = lo_reg;
+                                        regs[desc.r_out] = out;
+                                        subtract(new_cnt + 1u, 1u, flags);
+                                        remaining -= n * 13u;
+                                        if (new_cnt == 0)
+                                            cur += 13;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        decoded = &desc.first_prescaled;
                     } else if (decoded->cond < 14 && !passes(decoded->cond, flags))
                         goto advance_arm;
                 }
@@ -778,6 +915,84 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(vfp_math)
                     execute_vfp_arithmetic(op.value);
                     break;
+                EKALYNX_CASE(vfp_fmstat)
+                    flags = (flags & 0x0fffffffu) | (state_.fpscr & 0xf0000000u);
+                    break;
+                EKALYNX_CASE(ldrex)
+                    reg(op.d) = monitor_->exclusive_read32(this, reg(op.a));
+                    break;
+                EKALYNX_CASE(strex)
+                    reg(op.d) = !monitor_->exclusive_write32(this, reg(op.a), reg(op.b));
+                    break;
+                EKALYNX_CASE(add_pc_imm)
+                    reg(op.d) = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8u + op.value;
+                    break;
+                EKALYNX_CASE(mov_pc)
+                    reg(op.d) = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8u;
+                    break;
+                EKALYNX_CASE(mov_pc_r) {
+                    jump_target = reg(op.b) & ~3u;
+                    goto do_jump_arm;
+                }
+                EKALYNX_CASE(sub_pc_lsl) {
+                    const auto rhs = reg(op.b) << op.shift;
+                    jump_target = (op.flags ? (reg(op.a) + rhs) : (reg(op.a) - rhs)) & ~3u;
+                    goto do_jump_arm;
+                }
+                EKALYNX_CASE(movs_i) {
+                    const auto result = op.value;
+                    reg(op.d) = result;
+                    flags = (flags & ~(N | Z)) | (result & N) | (result ? 0 : Z);
+                    if (op.flags)
+                        flags = (flags & ~C) | ((result & N) ? C : 0);
+                    break;
+                }
+                EKALYNX_CASE(and_lsr)
+                    reg(op.d) = reg(op.a) & (reg(op.b) >> op.shift);
+                    break;
+                EKALYNX_CASE(sub_lsr)
+                    reg(op.d) = reg(op.a) - (reg(op.b) >> op.shift);
+                    break;
+                EKALYNX_CASE(sub_asr)
+                    reg(op.d) = reg(op.a) - static_cast<std::uint32_t>(static_cast<std::int32_t>(reg(op.b)) >> op.shift);
+                    break;
+                EKALYNX_CASE(eor_asr)
+                    reg(op.d) = reg(op.a) ^ static_cast<std::uint32_t>(static_cast<std::int32_t>(reg(op.b)) >> op.shift);
+                    break;
+                EKALYNX_CASE(bic_asr)
+                    reg(op.d) = reg(op.a) & ~static_cast<std::uint32_t>(static_cast<std::int32_t>(reg(op.b)) >> op.shift);
+                    break;
+                EKALYNX_CASE(cmp_asr)
+                    subtract(reg(op.a), static_cast<std::uint32_t>(static_cast<std::int32_t>(reg(op.b)) >> op.shift), flags);
+                    break;
+                EKALYNX_CASE(mov_reg_shift)
+                    reg(op.d) = reg_shift(reg(op.b), op.flags, reg(op.value) & 255u);
+                    break;
+                EKALYNX_CASE(orr_reg_shift)
+                    reg(op.d) = reg(op.a) | reg_shift(reg(op.b), op.flags, reg(op.value) & 255u);
+                    break;
+                EKALYNX_CASE(alu_reg_shift) {
+                    const auto rhs = reg_shift(reg(op.b), op.flags & 3u, reg(op.value) & 255u);
+                    const auto lhs = reg(op.a);
+                    switch (op.flags >> 2) {
+                    case 0:
+                        reg(op.d) = lhs & rhs;
+                        break;
+                    case 1:
+                        reg(op.d) = lhs ^ rhs;
+                        break;
+                    case 2:
+                        reg(op.d) = lhs - rhs;
+                        break;
+                    case 4:
+                        reg(op.d) = lhs + rhs;
+                        break;
+                    default:
+                        reg(op.d) = lhs & ~rhs;
+                        break;
+                    }
+                    break;
+                }
                 EKALYNX_CASE(write_flags)
                     flags = (flags & ~op.value) | (reg(op.b) & op.value);
                     break;
@@ -801,6 +1016,7 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(page_end)
                     goto done;
                 EKALYNX_CASE(word_loop_entry)
+                EKALYNX_CASE(lut_loop_entry)
                 EKALYNX_CASE(other) {
                     const auto pc = base + 4 * static_cast<std::uint32_t>(cur - ops);
                     retired_ = budget - remaining + 1;
@@ -861,7 +1077,7 @@ namespace eka2l1::arm {
                     break;
                 EKALYNX_CASE(adds_r)
                 EKALYNX_CASE(adds_adc) {
-                    reg(op.d) = add_flags(reg(op.a), reg(op.b), flags);
+                    reg(op.d) = add_flags(reg(op.a), reg(op.b) << op.shift, flags);
                     if (op.code == adds_adc && remaining > 1) {
                         const auto& next = *(++cur);
                         --remaining;
@@ -871,7 +1087,7 @@ namespace eka2l1::arm {
                 }
                 EKALYNX_CASE(subs_r)
                 EKALYNX_CASE(subs_sbc) {
-                    reg(op.d) = subtract(reg(op.a), reg(op.b), flags);
+                    reg(op.d) = subtract(reg(op.a), reg(op.b) << op.shift, flags);
                     if (op.code == subs_sbc && remaining > 1) {
                         const auto& next = *(++cur);
                         --remaining;
@@ -1130,10 +1346,57 @@ namespace eka2l1::arm {
                     if (!halfword.template operator()<ldrsh_index>(op))
                         goto done;
                     break;
+                EKALYNX_CASE(ldrsb_index)
+                    if (!halfword.template operator()<ldrsb_index>(op))
+                        goto done;
+                    break;
                 EKALYNX_CASE(strh_index)
                     if (!halfword.template operator()<strh_index>(op))
                         goto done;
                     break;
+                EKALYNX_CASE(transfer_index_ex) {
+                    const auto base_addr = reg(op.a);
+                    const auto raw = reg(op.b);
+                    const auto st = op.flags & 3u;
+                    const std::uint32_t off = st == 0 ? (raw << op.shift)
+                        : st == 1                     ? (raw >> op.shift)
+                                                      : static_cast<std::uint32_t>(static_cast<std::int32_t>(raw) >> op.shift);
+                    const auto updated = (op.flags & 4u) ? (base_addr - off) : (base_addr + off);
+                    const auto eff = (op.flags & 8u) ? base_addr : updated;
+                    bool ok;
+                    if (op.flags & 64u) {
+                        ok = (op.flags & 32u) ? transfer.template operator()<false, true>(eff, reg(op.d))
+                                              : transfer.template operator()<false, false>(eff, reg(op.d));
+                    } else {
+                        ok = (op.flags & 32u) ? transfer.template operator()<true, true>(eff, reg(op.d))
+                                              : transfer.template operator()<true, false>(eff, reg(op.d));
+                    }
+                    if (!ok)
+                        goto done;
+                    if (op.flags & 16u)
+                        reg(op.a) = updated;
+                    break;
+                }
+                EKALYNX_CASE(ldrd)
+                EKALYNX_CASE(strd) {
+                    const bool store = op.code == strd;
+                    const auto base_addr = reg(op.a);
+                    const auto updated = base_addr + op.value;
+                    const auto eff = (op.flags & 1u) ? base_addr : updated;
+                    auto* p = ptr(eff, 8, store);
+                    if (!p)
+                        goto done;
+                    if (store) {
+                        std::memcpy(p, &reg(op.d), 4);
+                        std::memcpy(p + 4, &reg(op.d + 4), 4);
+                    } else {
+                        std::memcpy(&reg(op.d), p, 4);
+                        std::memcpy(&reg(op.d + 4), p + 4, 4);
+                    }
+                    if (op.flags & 2u)
+                        reg(op.a) = updated;
+                    break;
+                }
                 EKALYNX_CASE(ldrb_index) {
                     const auto updated = reg(op.a) + (reg(op.b) << op.shift);
                     if (!transfer.template operator()<false, true>(updated, reg(op.d)))
@@ -1219,17 +1482,43 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(stm) {
                     const bool store = op.code == stm;
                     const auto base_reg = reg(op.a);
-                    auto* p = ptr(base_reg + static_cast<std::int8_t>(op.flags), 4 * op.shift, store);
-                    if (!p)
-                        goto done;
-                    if (store && (op.value & 0x8000))
-                        regs[15] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8;
-                    for (auto mask = op.value; mask; mask &= mask - 1, p += 4) {
-                        auto& r = regs[std::countr_zero(mask)];
-                        if (store)
-                            std::memcpy(p, &r, 4);
-                        else
-                            std::memcpy(&r, p, 4);
+                    const auto start_addr = base_reg + static_cast<std::int8_t>(op.flags);
+                    const auto bytes = 4u * op.shift;
+                    auto* p = ptr(start_addr, bytes, store);
+                    if (p) [[likely]] {
+                        if (store && (op.value & 0x8000))
+                            regs[15] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8;
+                        for (auto mask = op.value; mask; mask &= mask - 1, p += 4) {
+                            auto& r = regs[std::countr_zero(mask)];
+                            if (store)
+                                std::memcpy(p, &r, 4);
+                            else
+                                std::memcpy(&r, p, 4);
+                        }
+                    } else {
+                        if ((start_addr & 3u) != 0)
+                            goto done;
+                        const auto page0 = start_addr & ~4095u;
+                        const auto page1 = (start_addr + bytes - 4u) & ~4095u;
+                        if (page1 != page0 + 4096u)
+                            goto done;
+                        const auto& e0 = ftlb[tlb_idx(page0)];
+                        const auto& e1 = ftlb[tlb_idx(page1)];
+                        if ((store ? e0.write_addr : e0.read_addr) != page0
+                            || (store ? e1.write_addr : e1.read_addr) != page1)
+                            goto done;
+                        if (store && (op.value & 0x8000))
+                            regs[15] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8;
+                        auto addr = start_addr;
+                        for (auto mask = op.value; mask; mask &= mask - 1, addr += 4) {
+                            auto& r = regs[std::countr_zero(mask)];
+                            const auto bias = ((addr & ~4095u) == page0) ? e0.host_bias : e1.host_bias;
+                            auto* wp = reinterpret_cast<std::uint8_t*>(bias + static_cast<std::uintptr_t>(addr));
+                            if (store)
+                                std::memcpy(wp, &r, 4);
+                            else
+                                std::memcpy(&r, wp, 4);
+                        }
                     }
                     if (op.b)
                         reg(op.a) = base_reg + static_cast<std::int8_t>(op.b);
@@ -1308,7 +1597,7 @@ namespace eka2l1::arm {
             auto base = start & ~4095u;
             auto* slot_ptr = &lookup_page(base >> 12, true);
             if (!slot_ptr->thumb_ops) {
-                auto& entry = tlb_.entries[(base >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = etlb_[tlb_idx(base)];
                 if (entry.execute_addr != base)
                     return;
                 slot_ptr->thumb_ops = std::make_unique_for_overwrite<thumb::op[]>(2048);
@@ -1338,7 +1627,7 @@ namespace eka2l1::arm {
             bool c = state_.cpsr & C, v = state_.cpsr & V;
             std::uint32_t jump_target = 0;
             auto transfer = [ftlb, &regs]<typename U, bool store>(address addr, unsigned dst) {
-                const auto& entry = ftlb[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = ftlb[tlb_idx(addr)];
                 if (((addr + (sizeof(U) - 1)) & ~4095u) != (store ? entry.write_addr : entry.read_addr))
                     return false;
                 auto* ptr = reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(addr));
@@ -1369,18 +1658,18 @@ namespace eka2l1::arm {
                         const auto dst_addr = regs[desc.r_dst];
                         const auto lut0_addr = regs[desc.r_lut0];
                         const auto lut1_addr = regs[desc.r_lut1];
-                        const auto& s_e = ftlb[(src_addr >> 12) & r12l1::TLB_ENTRY_MASK];
-                        const auto& d_e = ftlb[(dst_addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                        const auto& s_e = ftlb[tlb_idx(src_addr)];
+                        const auto& d_e = ftlb[tlb_idx(dst_addr)];
                         auto resolve_lut = [&](std::uint32_t addr, std::uint32_t span) -> const std::uint8_t* {
                             const auto p0 = addr & ~4095u;
-                            const auto& e0 = ftlb[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                            const auto& e0 = ftlb[tlb_idx(addr)];
                             if (e0.read_addr != p0)
                                 return nullptr;
                             const auto base0 = e0.host_bias + static_cast<std::uintptr_t>(addr);
                             if (((addr + span - 1) & ~4095u) == p0)
                                 return reinterpret_cast<const std::uint8_t*>(base0);
                             const auto p1 = p0 + 4096u;
-                            const auto& e1 = ftlb[(p1 >> 12) & r12l1::TLB_ENTRY_MASK];
+                            const auto& e1 = ftlb[tlb_idx(p1)];
                             if (e1.read_addr == p1 && e1.host_bias == e0.host_bias)
                                 return reinterpret_cast<const std::uint8_t*>(base0);
                             return nullptr;
@@ -1852,7 +2141,7 @@ namespace eka2l1::arm {
                     const auto lhs = regs[op.lhs];
                     const auto count = rhs >> 4, bytes = 4u * (count + op.dst);
                     const auto address = load ? lhs : lhs - bytes;
-                    const auto& entry = ftlb[(address >> 12) & r12l1::TLB_ENTRY_MASK];
+                    const auto& entry = ftlb[tlb_idx(address)];
                     if (((address + (bytes - 1)) & ~4095u) != (load ? entry.read_addr : entry.write_addr))
                         goto done;
                     auto* ptr = reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(address));
@@ -1886,7 +2175,7 @@ namespace eka2l1::arm {
                     const unsigned mask = rhs | (op.dst << (load ? 15 : 14));
                     const auto bytes = 4u * std::popcount(mask);
                     const auto address = stack && !load ? lhs - bytes : lhs;
-                    const auto& entry = ftlb[(address >> 12) & r12l1::TLB_ENTRY_MASK];
+                    const auto& entry = ftlb[tlb_idx(address)];
                     if (((address + (bytes - 1)) & ~4095u) != (load ? entry.read_addr : entry.write_addr))
                         goto done;
                     auto* ptr = reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(address));
@@ -2288,10 +2577,10 @@ namespace eka2l1::arm {
                 const auto addr = multiple && (bits & (1u << 23)) ? base : updated;
                 const auto count = multiple ? vfp_payload_words(bits) : wide ? 2u : 1u;
                 auto* words = state_.fpu_registers.data() + first;
-                const auto& entry = tlb_.entries[(addr >> 12) & r12l1::TLB_ENTRY_MASK];
+                const auto& entry = ftlb_[tlb_idx(addr)];
                 if (!(flags & 0x200) && (load ? entry.read_addr : entry.write_addr) == (addr & ~4095u)
                     && (addr & 4095) + count * 4 <= 4096) {
-                    auto* host = entry.host_base + (addr & 4095);
+                    auto* host = reinterpret_cast<std::uint8_t*>(entry.host_bias + static_cast<std::uintptr_t>(addr));
                     if (load)
                         std::memcpy(words, host, 4 * count);
                     else

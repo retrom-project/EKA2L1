@@ -1,6 +1,10 @@
 #pragma once
 
-#define ADD_SVC_REGISTERS(mngr, map) mngr.svc_funcs_.insert(map.begin(), map.end())
+#define ADD_SVC_REGISTERS(mngr, map)              \
+    do {                                          \
+        mngr.svc_funcs_.insert(map.begin(), map.end()); \
+        mngr.rebuild_svc_cache();                 \
+    } while (0)
 
 namespace eka2l1::hle {
     class lib_manager;

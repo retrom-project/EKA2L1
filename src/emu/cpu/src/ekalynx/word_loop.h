@@ -216,4 +216,101 @@ namespace eka2l1::arm::ekalynx {
         }
         return count;
     }
+
+    // ARM 16-bit -> 32-bit two-table LUT pixel conversion loop with repeat-pixel shortcut:
+    //   ldrh  r_px,   [r_src], #+2
+    //   cmp   r_px,   r_prev
+    //   beq   +8 (to subs)
+    //   and   r_lo,   r_px, #0xff
+    //   mov   r_prev, r_px, lsr #8
+    //   add   r_lo,   r_lut0, r_lo, lsl #1
+    //   ldr   r_prev, [r_lut1, r_prev, lsl #2]
+    //   ldrh  r_lo,   [r_lo, #0]
+    //   orr   r_out,  r_prev, r_lo
+    //   mov   r_prev, r_px
+    //   subs  r_cnt,  r_cnt, #1
+    //   str   r_out,  [r_dst], #+4
+    //   bne   -12 (back to ldrh)
+    struct arm_lut_loop {
+        arm_op first_prescaled {};
+        std::uint8_t r_src, r_dst, r_cnt, r_px, r_prev, r_lo, r_out, r_lut0, r_lut1;
+    };
+
+    inline std::optional<arm_lut_loop> analyze_arm_lut_loop(const arm_op* ops) {
+        using enum arm_code;
+        const auto& o0 = ops[0];
+        const auto& o1 = ops[1];
+        const auto& o2 = ops[2];
+        const auto& o3 = ops[3];
+        const auto& o4 = ops[4];
+        const auto& o5 = ops[5];
+        const auto& o6 = ops[6];
+        const auto& o7 = ops[7];
+        const auto& o8 = ops[8];
+        const auto& o9 = ops[9];
+        const auto& o10 = ops[10];
+        const auto& o11 = ops[11];
+        const auto& o12 = ops[12];
+        if (o0.code != ldrh || o0.cond != 14 || o0.flags != 3 || o0.value != 2)
+            return {};
+        if (o1.code != cmp_r || o1.cond != 14)
+            return {};
+        if (o2.code != branch || o2.cond != 0 || o2.value != 8u)
+            return {};
+        if (o3.code != and_i || o3.cond != 14 || o3.value != 0xffu)
+            return {};
+        if (o4.code != mov_lsr || o4.cond != 14 || o4.shift != 8)
+            return {};
+        if (o5.code != add_lsl || o5.cond != 14 || o5.shift != 1)
+            return {};
+        if (o6.code != ldr_index || o6.cond != 14 || o6.shift != 2 || o6.flags != 0)
+            return {};
+        if (o7.code != ldrh || o7.cond != 14 || o7.flags != 0 || o7.value != 0)
+            return {};
+        if (o8.code != orr_lsl || o8.cond != 14 || o8.shift != 0)
+            return {};
+        if (o9.code != mov_lsl || o9.cond != 14 || o9.shift != 0)
+            return {};
+        if (o10.code != subs_i || o10.cond != 14 || o10.value != 1 || o10.a != o10.d)
+            return {};
+        if (o11.code != str_post || o11.cond != 14 || o11.value != 4)
+            return {};
+        if (o12.code != branch || o12.cond != 1 || o12.value != static_cast<std::uint32_t>(-12))
+            return {};
+
+        const std::uint8_t r_src = o0.a, r_px = o0.d;
+        std::uint8_t r_prev;
+        if (o1.a == r_px)
+            r_prev = o1.b;
+        else if (o1.b == r_px)
+            r_prev = o1.a;
+        else
+            return {};
+        const std::uint8_t r_lo = o3.d;
+        if (o3.a != r_px || o4.b != r_px || o4.d != r_prev)
+            return {};
+        const std::uint8_t r_lut0 = o5.a;
+        if (o5.b != r_lo || o5.d != r_lo)
+            return {};
+        const std::uint8_t r_lut1 = o6.a;
+        if (o6.b != r_prev || o6.d != r_prev)
+            return {};
+        if (o7.a != r_lo || o7.d != r_lo)
+            return {};
+        const std::uint8_t r_out = o8.d;
+        if (!((o8.a == r_prev && o8.b == r_lo) || (o8.a == r_lo && o8.b == r_prev)))
+            return {};
+        if (o9.b != r_px || o9.d != r_prev)
+            return {};
+        const std::uint8_t r_cnt = o10.d;
+        const std::uint8_t r_dst = o11.a;
+        if (o11.d != r_out)
+            return {};
+
+        const unsigned mask = (1u << r_src) | (1u << r_dst) | (1u << r_cnt) | (1u << r_px) | (1u << r_prev)
+            | (1u << r_lo) | (1u << r_out) | (1u << r_lut0) | (1u << r_lut1);
+        if ((mask & (1u << 15)) || std::popcount(mask) != 9)
+            return {};
+        return arm_lut_loop { {}, r_src, r_dst, r_cnt, r_px, r_prev, r_lo, r_out, r_lut0, r_lut1 };
+    }
 }

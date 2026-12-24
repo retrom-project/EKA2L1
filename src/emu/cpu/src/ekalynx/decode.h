@@ -363,7 +363,29 @@ namespace eka2l1::arm::ekalynx {
     X(subs_i) \
     X(ldrh_index) \
     X(ldrsh_index) \
+    X(ldrsb_index) \
     X(strh_index) \
+    X(transfer_index_ex) \
+    X(ldrd) \
+    X(strd) \
+    X(ldrex) \
+    X(strex) \
+    X(vfp_fmstat) \
+    X(add_pc_imm) \
+    X(mov_pc) \
+    X(mov_pc_r) \
+    X(sub_pc_lsl) \
+    X(movs_i) \
+    X(and_lsr) \
+    X(sub_lsr) \
+    X(sub_asr) \
+    X(eor_asr) \
+    X(bic_asr) \
+    X(cmp_asr) \
+    X(mov_reg_shift) \
+    X(orr_reg_shift) \
+    X(alu_reg_shift) \
+    X(lut_loop_entry) \
     X(ldr_pair) \
     EKALYNX_ARM_BLOCKS(EKALYNX_ARM_BLOCK_CODE, X) \
     X(page_end)
@@ -406,6 +428,12 @@ namespace eka2l1::arm::ekalynx {
             op.flags = (multiple && up ? 1 : 0) | (multiple && (bits & (1u << 21)) ? 2 : 0);
             return op;
         }
+        case opcode::vfp_status:
+            if ((bits & (1u << 20)) && op.d == 15) {
+                op.code = arm_code::vfp_fmstat;
+                return op;
+            }
+            break;
         case opcode::vfp_arithmetic:
             op.code = arm_code::vfp_math;
             op.value = bits;
@@ -476,8 +504,53 @@ namespace eka2l1::arm::ekalynx {
                 return op;
             }
         }
+        if (ins.op == opcode::data && ins.condition != 15 && !(bits & (1u << 20))) {
+            const unsigned kind = (bits >> 21) & 15;
+            const bool imm = (bits & (1u << 25)) != 0;
+            if (imm && (kind == 4 || kind == 2) && op.a == 15 && op.d != 15) {
+                const auto val = std::rotr(bits & 255u, static_cast<int>((bits >> 7) & 30));
+                op.code = arm_code::add_pc_imm;
+                op.value = (kind == 4) ? val : -val;
+                return op;
+            }
+            if (!imm && kind == 13 && !(bits & 0xff0)) {
+                if (op.b == 15 && op.d != 15) {
+                    op.code = arm_code::mov_pc;
+                    return op;
+                }
+                if (op.d == 15 && op.b != 15) {
+                    op.code = arm_code::mov_pc_r;
+                    return op;
+                }
+            }
+            if (!imm && (kind == 2 || kind == 4) && !(bits & 0x70) && op.d == 15 && op.a != 15 && op.b != 15) {
+                op.code = arm_code::sub_pc_lsl;
+                op.flags = (kind == 4) ? 1u : 0u;
+                return op;
+            }
+        }
         if (ins.condition == 15 || op.a == 15 || op.d == 15)
             return op;
+        if (ins.op == opcode::exclusive_read && ((bits >> 21) & 3) == 0) {
+            op.code = arm_code::ldrex;
+            return op;
+        }
+        if (ins.op == opcode::exclusive_write && ((bits >> 21) & 3) == 0 && op.b != 15) {
+            op.code = arm_code::strex;
+            return op;
+        }
+        if (ins.op == opcode::double_transfer && (bits & (1u << 22)) && op.d < 14 && !(op.d & 1)) {
+            const bool post = !(bits & (1u << 24));
+            const bool wb_bit = (bits & (1u << 21)) != 0;
+            const bool wb = post || wb_bit;
+            if (!(post && wb_bit) && (!wb || (op.a != op.d && op.a != op.d + 1))) {
+                op.code = (bits & 32) ? arm_code::strd : arm_code::ldrd;
+                const auto offset = ((bits >> 4) & 0xf0) | (bits & 15);
+                op.value = (bits & (1u << 23)) ? offset : -offset;
+                op.flags = (post ? 1u : 0u) | (wb ? 2u : 0u);
+            }
+            return op;
+        }
         const bool load = bits & (1 << 20);
         if (ins.op == opcode::multiply && !load && op.b != 15 && ((bits >> 8) & 15) != 15
             && ((bits & (1u << 21)) || op.d == 0)) {
@@ -493,16 +566,25 @@ namespace eka2l1::arm::ekalynx {
             op.value = (bits >> 8) & 15;
             return op;
         }
-        if (ins.op == opcode::half && (bits & 0x01E00F00) == 0x01800000 && op.b != 15) {
+        if (ins.op == opcode::half && !(bits & (1u << 22)) && !(bits & 0xf00) && op.b != 15) {
+            const bool post = !(bits & (1u << 24));
+            const bool wb_bit = (bits & (1u << 21)) != 0;
+            const bool wb = post || wb_bit;
+            const bool sub = !(bits & (1u << 23));
             const auto kind = (bits >> 5) & 3;
-            if (kind == 1) {
-                op.code = load ? arm_code::ldrh_index : arm_code::strh_index;
-                return op;
+            if (!(post && wb_bit) && (!wb || op.a != op.d)) {
+                if (!load && kind == 1)
+                    op.code = arm_code::strh_index;
+                else if (load && kind == 1)
+                    op.code = arm_code::ldrh_index;
+                else if (load && kind == 2)
+                    op.code = arm_code::ldrsb_index;
+                else if (load && kind == 3)
+                    op.code = arm_code::ldrsh_index;
+                if (op.code != arm_code::other)
+                    op.flags = (post ? 1u : 0u) | (wb ? 2u : 0u) | (sub ? 4u : 0u);
             }
-            if (load && kind == 3) {
-                op.code = arm_code::ldrsh_index;
-                return op;
-            }
+            return op;
         }
         if (ins.op == opcode::half && (bits & (1u << 22))) {
             const bool post = !(bits & (1u << 24));
@@ -529,31 +611,87 @@ namespace eka2l1::arm::ekalynx {
         if (ins.op == opcode::data) {
             const unsigned kind = (bits >> 21) & 15;
             const bool imm = bits & (1 << 25);
-            if (!imm && op.b != 15 && !(bits & 16)) {
-                const auto shift_type = (bits >> 5) & 3;
-                if (!op.shift && !load && kind == 13 && shift_type == 2) {
-                    op.code = arm_code::mov_asr;
-                    op.shift = 31;
-                    return op;
-                }
-                if (op.shift) {
-                    if (!load && kind == 13 && (shift_type == 1 || shift_type == 2)) {
-                        op.code = shift_type == 1 ? arm_code::mov_lsr : arm_code::mov_asr;
+            if (!imm && !load && (bits & 16) && !(bits & 128) && op.b != 15) {
+                const unsigned rs = (bits >> 8) & 15;
+                if (rs != 15) {
+                    const auto shift_type = (bits >> 5) & 3;
+                    op.value = rs;
+                    if (kind == 13) {
+                        op.code = arm_code::mov_reg_shift;
+                        op.flags = shift_type;
                         return op;
                     }
-                    if (load && kind == 13 && shift_type == 1) {
+                    if (kind == 12) {
+                        op.code = arm_code::orr_reg_shift;
+                        op.flags = shift_type;
+                        return op;
+                    }
+                    if (kind == 0 || kind == 1 || kind == 2 || kind == 4 || kind == 14) {
+                        op.code = arm_code::alu_reg_shift;
+                        op.flags = static_cast<std::uint8_t>((kind << 2) | shift_type);
+                        return op;
+                    }
+                }
+            }
+            if (!imm && op.b != 15 && !(bits & 16)) {
+                const auto shift_type = (bits >> 5) & 3;
+                if (shift_type == 2) {
+                    if (!op.shift)
+                        op.shift = 31;
+                    if (!load && kind == 13) {
+                        op.code = arm_code::mov_asr;
+                        return op;
+                    }
+                    if (!load && kind == 12) {
+                        op.code = arm_code::orr_asr;
+                        return op;
+                    }
+                    if (!load && kind == 4) {
+                        op.code = arm_code::add_asr;
+                        return op;
+                    }
+                    if (!load && kind == 2) {
+                        op.code = arm_code::sub_asr;
+                        return op;
+                    }
+                    if (!load && kind == 1) {
+                        op.code = arm_code::eor_asr;
+                        return op;
+                    }
+                    if (!load && kind == 14) {
+                        op.code = arm_code::bic_asr;
+                        return op;
+                    }
+                    if (load && kind == 10) {
+                        op.code = arm_code::cmp_asr;
+                        return op;
+                    }
+                } else if (shift_type == 1 && op.shift) {
+                    if (!load && kind == 13) {
+                        op.code = arm_code::mov_lsr;
+                        return op;
+                    }
+                    if (load && kind == 13) {
                         op.code = arm_code::movs_lsr;
                         return op;
                     }
-                    if (!load && kind == 12 && (shift_type == 1 || shift_type == 2)) {
-                        op.code = shift_type == 1 ? arm_code::orr_lsr : arm_code::orr_asr;
+                    if (!load && kind == 12) {
+                        op.code = arm_code::orr_lsr;
                         return op;
                     }
-                    if (!load && kind == 4 && (shift_type == 1 || shift_type == 2)) {
-                        op.code = shift_type == 1 ? arm_code::add_lsr : arm_code::add_asr;
+                    if (!load && kind == 4) {
+                        op.code = arm_code::add_lsr;
                         return op;
                     }
-                    if (load && kind == 3 && shift_type == 1) {
+                    if (!load && kind == 0) {
+                        op.code = arm_code::and_lsr;
+                        return op;
+                    }
+                    if (!load && kind == 2) {
+                        op.code = arm_code::sub_lsr;
+                        return op;
+                    }
+                    if (load && kind == 3) {
                         op.code = arm_code::rsbs_lsr;
                         return op;
                     }
@@ -570,13 +708,16 @@ namespace eka2l1::arm::ekalynx {
             else if (imm && (kind == 0 || (kind == 8 && load))) {
                 op.code = kind == 8 ? arm_code::tst_i : load ? arm_code::ands_i : arm_code::and_i;
                 op.flags = (bits >> 8) & 15;
+            } else if (load && imm && kind == 13) {
+                op.code = arm_code::movs_i;
+                op.flags = (bits >> 8) & 15;
             } else if (!load && kind == 4)
                 op.code = imm ? arm_code::add_i : arm_code::add_lsl;
-            else if (load && kind == 4 && !imm && !op.shift)
+            else if (load && kind == 4 && !imm)
                 op.code = arm_code::adds_r;
             else if (!load && kind == 2)
                 op.code = imm ? arm_code::sub_i : arm_code::sub_lsl;
-            else if (load && kind == 2 && !imm && !op.shift)
+            else if (load && kind == 2 && !imm)
                 op.code = arm_code::subs_r;
             else if (!load && kind == 3)
                 op.code = imm ? arm_code::rsb_i : arm_code::rsb_r;
@@ -636,6 +777,16 @@ namespace eka2l1::arm::ekalynx {
                 op.code = byte ? (load ? arm_code::ldrb_index : arm_code::strb_index)
                                : (load ? arm_code::ldr_index : arm_code::str_index);
                 op.flags = wb;
+            } else if (!imm && op.b != 15 && (pre || !wb)) {
+                const auto shift_type = (bits >> 5) & 3;
+                const bool eff_wb = !pre || wb;
+                if (shift_type <= 2 && !(shift_type == 1 && !op.shift) && (!eff_wb || op.a != op.d)) {
+                    if (shift_type == 2 && !op.shift)
+                        op.shift = 31;
+                    op.code = arm_code::transfer_index_ex;
+                    op.flags = static_cast<std::uint8_t>(shift_type | (up ? 0u : 4u) | (pre ? 0u : 8u)
+                        | (eff_wb ? 16u : 0u) | (byte ? 32u : 0u) | (load ? 64u : 0u));
+                }
             }
         }
         return op;
