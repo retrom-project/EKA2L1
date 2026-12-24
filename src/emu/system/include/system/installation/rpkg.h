@@ -35,7 +35,7 @@ namespace eka2l1 {
 
         bool should_install_requires_additional_rpkg(const host_path &path);
 
-        device_installation_error install_rom(device_manager *dvc, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb);
+        device_installation_error install_rom(device_manager *dvc, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb, const bool mount_in_place = false);
         device_installation_error install_rpkg(device_manager *dvc, const host_path &path, const host_path &devices_rom_path, std::string &firmware_code, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb, const bool mount_in_place = false);
 
         /**

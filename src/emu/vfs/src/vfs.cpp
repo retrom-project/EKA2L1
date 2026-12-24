@@ -1455,11 +1455,14 @@ namespace eka2l1 {
             return guest_path::from_utf8(out);
         }
 
-        const loader::rom_dir *find_rom_dir(const std::string &rel_lower) const {
+        const loader::rom_dir *find_rom_dir(const std::string &rel_lower, std::string *canonical_rel_out = nullptr) const {
             if (!rom_cache || rom_cache->root.root_dirs.empty()) {
                 return nullptr;
             }
             const loader::rom_dir *cur = &(rom_cache->root.root_dirs[0].dir);
+            if (canonical_rel_out) {
+                canonical_rel_out->clear();
+            }
             if (rel_lower.empty()) {
                 return cur;
             }
@@ -1492,6 +1495,12 @@ namespace eka2l1 {
                         }
                         cur = found;
                     }
+                    if (canonical_rel_out) {
+                        if (!canonical_rel_out->empty()) {
+                            canonical_rel_out->push_back('/');
+                        }
+                        *canonical_rel_out += common::ucs2_to_utf8(cur->name);
+                    }
                 }
                 if (slash == std::string::npos) {
                     break;
@@ -1501,7 +1510,7 @@ namespace eka2l1 {
             return cur;
         }
 
-        const loader::rom_entry *find_rom_file_entry(const std::string &rel_lower) const {
+        const loader::rom_entry *find_rom_file_entry(const std::string &rel_lower, std::string *canonical_rel_out = nullptr) const {
             if (rel_lower.empty() || !rom_cache || rom_cache->root.root_dirs.empty()) {
                 return nullptr;
             }
@@ -1511,24 +1520,32 @@ namespace eka2l1 {
             if (leaf.empty()) {
                 return nullptr;
             }
-            const loader::rom_dir *dir = find_rom_dir(parent_lower);
+            std::string parent_canon;
+            const loader::rom_dir *dir = find_rom_dir(parent_lower, canonical_rel_out ? &parent_canon : nullptr);
             if (!dir) {
                 return nullptr;
             }
             const guest_path target = guest_path::from_utf8(leaf);
+            const loader::rom_entry *found = nullptr;
             auto it = std::lower_bound(dir->entries.begin(), dir->entries.end(), target,
                 [](const loader::rom_entry &lhs, const guest_path &rhs) {
                     return guest_path(lhs.name) < rhs;
                 });
             if (it != dir->entries.end() && !it->dir && !(it->attrib & 0x10) && guest_path(it->name) == target) {
-                return &(*it);
-            }
-            for (const auto &ent : dir->entries) {
-                if (!ent.dir && !(ent.attrib & 0x10) && guest_path(ent.name) == target) {
-                    return &ent;
+                found = &(*it);
+            } else {
+                for (const auto &ent : dir->entries) {
+                    if (!ent.dir && !(ent.attrib & 0x10) && guest_path(ent.name) == target) {
+                        found = &ent;
+                        break;
+                    }
                 }
             }
-            return nullptr;
+            if (found && canonical_rel_out) {
+                const std::string ent_name = common::ucs2_to_utf8(found->name);
+                *canonical_rel_out = parent_canon.empty() ? ent_name : (parent_canon + "/" + ent_name);
+            }
+            return found;
         }
 
         std::uint64_t rom_timestamp() const {
@@ -1549,14 +1566,18 @@ namespace eka2l1 {
                 return false;
             }
             common::create_directories(dest.parent());
-            common::wo_std_file_stream wf(dest, true);
-            if (!wf.valid()) {
-                return false;
+            bool ok = false;
+            {
+                common::wo_std_file_stream wf(dest, true);
+                if (!wf.valid()) {
+                    return false;
+                }
+                ok = (ent.size == 0) || (wf.write(src, ent.size) == ent.size);
             }
-            if (ent.size > 0 && wf.write(src, ent.size) != ent.size) {
-                return false;
+            if (!ok) {
+                common::remove(dest);
             }
-            return true;
+            return ok;
         }
 
         bool is_raw_touched(const std::string &rel_lower) const {
@@ -1689,8 +1710,10 @@ namespace eka2l1 {
                 return std::nullopt;
             }
             const auto *rec = rpkg_ ? rpkg_->find_entry(rel_lower) : nullptr;
-            const auto *rom_ent = find_rom_file_entry(rel_lower);
-            const auto *rom_d = find_rom_dir(rel_lower);
+            std::string rom_canon;
+            const auto *rom_ent = find_rom_file_entry(rel_lower, &rom_canon);
+            std::string rom_dir_canon;
+            const auto *rom_d = rom_ent ? nullptr : find_rom_dir(rel_lower, &rom_dir_canon);
             if (!rpkg_ && !rom_ent && !rom_d) {
                 return physical_file_system::get_raw_path(path);
             }
@@ -1698,17 +1721,22 @@ namespace eka2l1 {
             if (rec) {
                 mat_rel = rec->rel_orig;
             } else if (rom_ent) {
-                const std::size_t slash = rel_orig.rfind('/');
-                const std::string ent_name = common::ucs2_to_utf8(rom_ent->name);
-                mat_rel = (slash == std::string::npos) ? ent_name : (rel_orig.substr(0, slash + 1) + ent_name);
+                mat_rel = rom_canon;
+            } else if (rom_d) {
+                mat_rel = rom_dir_canon;
             }
-            const host_path phys = build_physical_rom_path(mat_rel);
+            // Prefer existing case-folded physical directory casing when available so uppercase guest
+            // paths never create duplicate sibling directories on case-sensitive POSIX/WasmFS.
+            const guest_path canon_guest = build_normalized_guest_path(path, mat_rel);
+            const auto folded_opt = physical_file_system::get_raw_path(canon_guest);
+            const host_path phys = folded_opt.has_value() ? *folded_opt : build_physical_rom_path(mat_rel);
             {
                 std::lock_guard<std::mutex> lock(rpkg_mat_mutex_);
-                raw_path_touched_.insert(rel_lower);
                 if (!common::exists(phys)) {
                     if (rec) {
-                        rpkg_->extract_to_file(*rec, phys);
+                        if (!rpkg_->extract_to_file(*rec, phys)) {
+                            return std::nullopt;
+                        }
                     } else if (rom_ent) {
                         if (!extract_rom_entry_to_file(*rom_ent, phys) && !rel_orig.empty()) {
                             common::create_directories(phys.parent());
@@ -1719,6 +1747,7 @@ namespace eka2l1 {
                         common::create_directories(phys.parent());
                     }
                 }
+                raw_path_touched_.insert(rel_lower);
             }
             return phys;
         }
@@ -1917,6 +1946,10 @@ namespace eka2l1 {
                     info.full_path = path;
                     info.name = rec->name.empty() ? path.filename() : guest_path::from_utf8(rec->name);
                     info.attribute = drv_attrib;
+                    if (!rec->is_dir && rec->uid_cached) {
+                        info.has_cached_uids = true;
+                        info.cached_uids = rec->has_valid_uid ? rec->cached_uids : std::array<std::uint32_t, 3>{ 0, 0, 0 };
+                    }
                     return info;
                 }
             }
@@ -1942,6 +1975,9 @@ namespace eka2l1 {
         }
 
         std::optional<guest_path> find_entry_with_address(const guest_path &clue, const address addr) override {
+            if (!rom_cache || rom_cache->root.root_dirs.empty()) {
+                return std::nullopt;
+            }
             guest_path the_base_path = clue;
             loader::rom_dir *the_base_dir = &(rom_cache->root.root_dirs[0].dir);
 

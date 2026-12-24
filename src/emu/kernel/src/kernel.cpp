@@ -1579,6 +1579,8 @@ namespace eka2l1 {
             return false;
         }
 
+        unmap_rom();
+
         mem::vm_address chunk_base = addr;
         std::size_t rebase_offset = 0;
 

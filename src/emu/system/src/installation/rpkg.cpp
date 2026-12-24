@@ -73,12 +73,14 @@ namespace eka2l1::loader {
         }
         const bool is_read_only = (st.st_mode & 0222) == 0;
         if (!is_read_only && ::rename(src.utf8().c_str(), dest.utf8().c_str()) == 0) {
+            ::unlink(pointer_dest.utf8().c_str());
             common::invalidate_folded_directory_indexes();
             return true;
         }
         return write_path_pointer_file(pointer_dest, src);
 #else
         if (common::move_file(src, dest)) {
+            common::remove(pointer_dest);
             return true;
         }
         return write_path_pointer_file(pointer_dest, src);
@@ -224,7 +226,7 @@ namespace eka2l1::loader {
         return !failed;
     }
 
-    device_installation_error install_rom(device_manager *dvcmngr, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb) {
+    device_installation_error install_rom(device_manager *dvcmngr, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb, const bool mount_in_place) {
         const host_path temp_z_path(eka2l1::add_path(drives_z_resident_path, "temp\\"));
         progress_changed_callback wrapped_cb_1 = nullptr;
 
@@ -303,7 +305,16 @@ namespace eka2l1::loader {
         const host_path rom_path(add_path(rom_resident_path, firmcode_low + "\\"));
         common::create_directories(rom_path);
 
-        eka2l1::common::copy_file(path, eka2l1::host_path{eka2l1::add_path(rom_path, "SYM.ROM")}, true);
+        const host_path rom_dest{ eka2l1::add_path(rom_path, "SYM.ROM") };
+        const host_path rom_pointer{ rom_dest.utf8() + ".path" };
+        const bool placed = mount_in_place
+            ? place_in_place_or_pointer(path, rom_dest, rom_pointer)
+            : eka2l1::common::copy_file(path, rom_dest, true);
+        if (!placed) {
+            dvcmngr->delete_device(firmcode);
+            common::delete_folder(eka2l1::host_path{add_path(drives_z_resident_path, firmcode_low + "\\")});
+            return device_installation_rom_fail_to_copy;
+        }
 
         if (progress_cb) {
             progress_cb(3, 3);
@@ -321,7 +332,7 @@ namespace eka2l1::loader {
         }
 
         if (rpkg_path.empty() && !should_install_requires_additional_rpkg(rom_path)) {
-            return install_rom(dvcmngr, rom_path, rom_resident_path, drives_z_resident_path, isolate_drives, progress_cb, cancel_cb);
+            return install_rom(dvcmngr, rom_path, rom_resident_path, drives_z_resident_path, isolate_drives, progress_cb, cancel_cb, mount_rpkg_in_place);
         }
 
         if (rpkg_path.empty() || !common::exists(rpkg_path)) {
@@ -596,6 +607,7 @@ namespace eka2l1::loader {
             const host_path rpkg_pointer{ add_path(devices_rom_path, firmcode_low + ".rpkg.path") };
             if (!place_in_place_or_pointer(path, rpkg_dest, rpkg_pointer)) {
                 LOG_ERROR(SYSTEM, "Failed to place in-place ROFS archive at {}", rpkg_dest);
+                dvcmngr->delete_device(firmcode);
                 common::delete_folder(eka2l1::host_path{add_path(devices_rom_path, firmcode_low + "\\")});
                 return device_installation_general_failure;
             }

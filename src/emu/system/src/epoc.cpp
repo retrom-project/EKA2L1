@@ -489,8 +489,8 @@ namespace eka2l1 {
                         // no SYM.ROM and deletes an otherwise valid dump below.
                         const host_path rom_directory(eka2l1::add_path(storage_path, eka2l1::add_path("roms", common::lowercase_string(firm_name) + "\\")));
                         const host_path rom_file(eka2l1::add_path(rom_directory, "SYM.ROM"));
-                        const host_path rom_pointer(rom_file.utf8() + ".path");
-                        if (!common::exists(rom_file) && !common::exists(rom_pointer)) {
+                        const host_path resolved_rom = loader::resolve_rom_source_path(rom_file);
+                        if (!common::exists(resolved_rom)) {
                             LOG_ERROR(SYSTEM, "Removing broken device: {} ({})", model, firm_name);
                             eka2l1::common::delete_folder(rom_directory);
                             eka2l1::common::delete_folder(full_entry_path);

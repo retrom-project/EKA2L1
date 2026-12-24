@@ -83,13 +83,19 @@ namespace eka2l1::epoc::fs {
         sym_entry.uid1 = sym_entry.uid2 = sym_entry.uid3 = 0xDEADBEEF;
 
         if (info.type == io_component_type::file) {
-            // Temporarily open it to read UIDs
-            symfile f = io->open_file(fullpath_ucs2, READ_MODE | BIN_MODE);
+            if (info.has_cached_uids) {
+                sym_entry.uid1 = info.cached_uids[0];
+                sym_entry.uid2 = info.cached_uids[1];
+                sym_entry.uid3 = info.cached_uids[2];
+            } else {
+                // Temporarily open it to read UIDs
+                symfile f = io->open_file(fullpath_ucs2, READ_MODE | BIN_MODE);
 
-            if (f && f->valid()) {
-                f->read_file(&sym_entry.uid1, sizeof(sym_entry.uid1), 1);
-                f->read_file(&sym_entry.uid2, sizeof(sym_entry.uid2), 1);
-                f->read_file(&sym_entry.uid3, sizeof(sym_entry.uid3), 1);
+                if (f && f->valid()) {
+                    f->read_file(&sym_entry.uid1, sizeof(sym_entry.uid1), 1);
+                    f->read_file(&sym_entry.uid2, sizeof(sym_entry.uid2), 1);
+                    f->read_file(&sym_entry.uid3, sizeof(sym_entry.uid3), 1);
+                }
             }
         }
     }

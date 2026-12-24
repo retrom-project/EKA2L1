@@ -545,33 +545,48 @@ namespace eka2l1::loader {
                 return fail_gzip();
             }
 
-            if (total_out == cap) {
-                if (cap >= kMaxRomBytes) {
-                    LOG_ERROR(LOADER, "Gzip ROM exceeds {} byte maximum in {}", kMaxRomBytes, resolved);
-                    return fail_gzip();
-                }
-                const std::size_t new_cap = std::min<std::size_t>(
-                    kMaxRomBytes, std::max<std::size_t>(cap * 2, cap + 4 * 1024 * 1024));
-                void *new_buf = common::map_memory(new_cap);
-                if (!new_buf || !common::commit(new_buf, new_cap, prot_read_write)) {
-                    if (new_buf) {
-                        common::unmap_memory(new_buf, new_cap);
-                    }
-                    return fail_gzip();
-                }
-                std::memcpy(new_buf, buf, total_out);
-                common::unmap_memory(buf, cap);
-                buf = new_buf;
-                cap = new_cap;
+            // When output fills cap (common when cap == gzip ISIZE hint and the 8-byte trailer
+            // arrives in the next chunk), probe 1 byte first so consuming the gzip trailer never
+            // triggers a spurious 2x buffer doubling or false overflow at kMaxRomBytes.
+            std::uint8_t overflow_probe = 0;
+            const bool at_cap = (total_out == cap);
+            uInt avail_out = 1;
+            if (at_cap) {
+                zs.next_out = &overflow_probe;
+            } else {
+                const std::size_t space = cap - total_out;
+                avail_out = static_cast<uInt>(std::min<std::size_t>(space, static_cast<std::size_t>(0x7FFFFFFFU)));
+                zs.next_out = static_cast<std::uint8_t *>(buf) + total_out;
             }
-
-            const std::size_t space = cap - total_out;
-            const uInt avail_out = static_cast<uInt>(std::min<std::size_t>(space, static_cast<std::size_t>(0x7FFFFFFFU)));
-            zs.next_out = static_cast<std::uint8_t *>(buf) + total_out;
             zs.avail_out = avail_out;
 
             const int zret = inflate(&zs, Z_NO_FLUSH);
-            total_out += (avail_out - zs.avail_out);
+            const std::size_t produced = avail_out - zs.avail_out;
+
+            if (at_cap) {
+                if (produced > 0) {
+                    if (cap >= kMaxRomBytes) {
+                        LOG_ERROR(LOADER, "Gzip ROM exceeds {} byte maximum in {}", kMaxRomBytes, resolved);
+                        return fail_gzip();
+                    }
+                    const std::size_t new_cap = std::min<std::size_t>(
+                        kMaxRomBytes, std::max<std::size_t>(cap * 2, cap + 4 * 1024 * 1024));
+                    void *new_buf = common::map_memory(new_cap);
+                    if (!new_buf || !common::commit(new_buf, new_cap, prot_read_write)) {
+                        if (new_buf) {
+                            common::unmap_memory(new_buf, new_cap);
+                        }
+                        return fail_gzip();
+                    }
+                    std::memcpy(new_buf, buf, total_out);
+                    common::unmap_memory(buf, cap);
+                    buf = new_buf;
+                    cap = new_cap;
+                    static_cast<std::uint8_t *>(buf)[total_out++] = overflow_probe;
+                }
+            } else {
+                total_out += produced;
+            }
 
             if (zret == Z_STREAM_END) {
                 if (zs.avail_in == 0 && file_pos >= file_size) {

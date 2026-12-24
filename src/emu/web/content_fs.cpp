@@ -59,6 +59,9 @@ namespace {
             if (offset >= size_) {
                 return 0;
             }
+            if (emscripten_is_main_browser_thread()) {
+                return -EIO;
+            }
             length = std::min(length, static_cast<size_t>(size_ - offset));
             std::lock_guard<std::mutex> lock(g_read_mutex);
             size_t done = 0;
@@ -74,9 +77,14 @@ namespace {
                 g_slot.control[9].store(id_);
                 g_slot.control[10].store(static_cast<int32_t>(at));
                 g_slot.control[11].store(static_cast<int32_t>(at >> 32));
-                g_slot.control[0].store(1);
+                // Atomically claim the idle slot so a concurrent close() writing closedState (4)
+                // can never be overwritten back to 1 and deadlock emscripten_futex_wait().
+                int32_t expected_idle = 0;
+                if (g_slot.control[6].load() || !g_slot.control[0].compare_exchange_strong(expected_idle, 1)) {
+                    return -EIO;
+                }
                 emscripten_futex_wake(&g_slot.control[0], INT_MAX);
-                while (g_slot.control[0].load() == 1) {
+                while (g_slot.control[0].load() == 1 && !g_slot.control[6].load()) {
                     emscripten_futex_wait(&g_slot.control[0], 1, INFINITY);
                 }
                 if (g_slot.control[6].load() || g_slot.control[0].load() != 2

@@ -236,13 +236,18 @@ namespace eka2l1 {
                 }
                 pos = slash + 1;
             } else {
+                const auto existing_it = entries_.find(cur_lower);
+                if (existing_it != entries_.end() && existing_it->second.is_dir) {
+                    // Reject file colliding with an existing directory entry.
+                    break;
+                }
                 rpkg_entry_record frec = tmpl;
                 frec.name = comp;
                 frec.rel_orig = cur_orig;
                 frec.rel_lower = cur_lower;
                 frec.is_dir = false;
                 frec.in_archive = true;
-                const bool inserted = entries_.find(cur_lower) == entries_.end();
+                const bool inserted = (existing_it == entries_.end());
                 entries_[cur_lower] = frec;
                 if (inserted) {
                     file_keys_.push_back(cur_lower);
@@ -734,10 +739,15 @@ namespace eka2l1 {
 
     std::shared_ptr<const std::vector<std::uint8_t>> rpkg_archive::read_decompressed_entry(
         const rpkg_entry_record &rec) const {
-        if (rec.is_dir) {
+        constexpr std::uint64_t kMaxEntryBytes = 256ULL * 1024ULL * 1024ULL;
+        if (rec.is_dir || rec.data_size > kMaxEntryBytes) {
             return nullptr;
         }
         if (rec.data_size == 0) {
+            if (format_ == rofs_archive_format::pkzip && rec.crc32 != 0) {
+                LOG_ERROR(VFS, "PKZIP empty entry '{}' has non-zero CRC32", rec.rel_orig);
+                return nullptr;
+            }
             return std::make_shared<std::vector<std::uint8_t>>();
         }
         {
@@ -952,103 +962,104 @@ namespace eka2l1 {
             common::create_directories(dest);
             return true;
         }
-        common::create_directories(dest.parent());
-        common::wo_std_file_stream wf(dest, true);
-        if (!wf.valid()) {
+        if (rec.data_size == 0 && format_ == rofs_archive_format::pkzip && rec.crc32 != 0) {
             return false;
         }
-        if (rec.data_size == 0) {
-            return true;
-        }
-
         std::uint64_t payload_off = 0;
-        if (!resolve_payload_offset(rec, payload_off)) {
+        if (rec.data_size > 0 && !resolve_payload_offset(rec, payload_off)) {
             return false;
         }
 
-        if (rec.compression_method == kZipMethodStore) {
-            std::vector<std::uint8_t> buf(std::min<std::size_t>(
-                65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.data_size))));
-            std::uint64_t left = rec.data_size;
-            std::uint64_t off = payload_off;
-            uLong crc = 0;
-            while (left > 0) {
-                const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
-                if (read_at(off, buf.data(), take) != take) {
-                    return false;
-                }
-                if (wf.write(buf.data(), take) != take) {
-                    return false;
-                }
-                if (format_ == rofs_archive_format::pkzip) {
-                    crc = ::crc32(crc, buf.data(), static_cast<uInt>(take));
-                }
-                off += take;
-                left -= take;
-            }
-            if (format_ == rofs_archive_format::pkzip && static_cast<std::uint32_t>(crc) != rec.crc32) {
+        common::create_directories(dest.parent());
+        bool ok = false;
+        {
+            common::wo_std_file_stream wf(dest, true);
+            if (!wf.valid()) {
                 return false;
             }
-            return true;
-        }
-
-        if (rec.compression_method == kZipMethodDeflate) {
-            z_stream zs{};
-            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
-                return false;
+            if (rec.data_size == 0) {
+                return true;
             }
-            std::vector<std::uint8_t> in_buf(std::min<std::size_t>(
-                65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.compressed_size))));
-            std::vector<std::uint8_t> out_buf(std::min<std::size_t>(
-                65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.data_size))));
-            std::uint64_t comp_left = rec.compressed_size;
-            std::uint64_t comp_off = payload_off;
-            std::uint64_t total_out = 0;
-            uLong crc = 0;
-            int zret = Z_OK;
 
-            while (zret != Z_STREAM_END) {
-                if (zs.avail_in == 0) {
-                    if (comp_left == 0) {
-                        inflateEnd(&zs);
-                        return false;
+            if (rec.compression_method == kZipMethodStore) {
+                std::vector<std::uint8_t> buf(std::min<std::size_t>(
+                    65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.data_size))));
+                std::uint64_t left = rec.data_size;
+                std::uint64_t off = payload_off;
+                uLong crc = 0;
+                ok = true;
+                while (left > 0) {
+                    const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(left, buf.size()));
+                    if (read_at(off, buf.data(), take) != take || wf.write(buf.data(), take) != take) {
+                        ok = false;
+                        break;
                     }
-                    const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(comp_left, in_buf.size()));
-                    if (read_at(comp_off, in_buf.data(), take) != take) {
-                        inflateEnd(&zs);
-                        return false;
+                    if (format_ == rofs_archive_format::pkzip) {
+                        crc = ::crc32(crc, buf.data(), static_cast<uInt>(take));
                     }
-                    comp_off += take;
-                    comp_left -= take;
-                    zs.next_in = in_buf.data();
-                    zs.avail_in = static_cast<uInt>(take);
+                    off += take;
+                    left -= take;
                 }
+                if (ok && format_ == rofs_archive_format::pkzip && static_cast<std::uint32_t>(crc) != rec.crc32) {
+                    ok = false;
+                }
+            } else if (rec.compression_method == kZipMethodDeflate) {
+                z_stream zs{};
+                if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+                    std::vector<std::uint8_t> in_buf(std::min<std::size_t>(
+                        65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.compressed_size))));
+                    std::vector<std::uint8_t> out_buf(std::min<std::size_t>(
+                        65536, static_cast<std::size_t>(std::max<std::uint64_t>(1, rec.data_size))));
+                    std::uint64_t comp_left = rec.compressed_size;
+                    std::uint64_t comp_off = payload_off;
+                    std::uint64_t total_out = 0;
+                    uLong crc = 0;
+                    int zret = Z_OK;
+                    bool failed = false;
 
-                zs.next_out = out_buf.data();
-                zs.avail_out = static_cast<uInt>(out_buf.size());
-                zret = inflate(&zs, Z_NO_FLUSH);
-                const std::size_t produced = out_buf.size() - zs.avail_out;
-                if (produced > 0) {
-                    if (produced > rec.data_size - total_out) {
-                        inflateEnd(&zs);
-                        return false;
+                    while (zret != Z_STREAM_END) {
+                        if (zs.avail_in == 0) {
+                            if (comp_left == 0) {
+                                failed = true;
+                                break;
+                            }
+                            const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(comp_left, in_buf.size()));
+                            if (read_at(comp_off, in_buf.data(), take) != take) {
+                                failed = true;
+                                break;
+                            }
+                            comp_off += take;
+                            comp_left -= take;
+                            zs.next_in = in_buf.data();
+                            zs.avail_in = static_cast<uInt>(take);
+                        }
+
+                        zs.next_out = out_buf.data();
+                        zs.avail_out = static_cast<uInt>(out_buf.size());
+                        zret = inflate(&zs, Z_NO_FLUSH);
+                        const std::size_t produced = out_buf.size() - zs.avail_out;
+                        if (produced > 0) {
+                            if (produced > rec.data_size - total_out || wf.write(out_buf.data(), produced) != produced) {
+                                failed = true;
+                                break;
+                            }
+                            crc = ::crc32(crc, out_buf.data(), static_cast<uInt>(produced));
+                            total_out += produced;
+                        }
+                        if (zret != Z_OK && zret != Z_STREAM_END) {
+                            failed = true;
+                            break;
+                        }
                     }
-                    if (wf.write(out_buf.data(), produced) != produced) {
-                        inflateEnd(&zs);
-                        return false;
-                    }
-                    crc = ::crc32(crc, out_buf.data(), static_cast<uInt>(produced));
-                    total_out += produced;
-                }
-                if (zret != Z_OK && zret != Z_STREAM_END) {
                     inflateEnd(&zs);
-                    return false;
+                    ok = !failed && total_out == rec.data_size && static_cast<std::uint32_t>(crc) == rec.crc32;
                 }
             }
-            inflateEnd(&zs);
-            return total_out == rec.data_size && static_cast<std::uint32_t>(crc) == rec.crc32;
         }
 
-        return false;
+        if (!ok) {
+            common::remove(dest);
+        }
+        return ok;
     }
 }

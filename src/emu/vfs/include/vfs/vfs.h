@@ -216,6 +216,9 @@ namespace eka2l1 {
         io_component_type type;
         std::size_t size;
         std::uint64_t last_write = 0;
+
+        bool has_cached_uids = false;
+        std::array<std::uint32_t, 3> cached_uids{};
     };
 
     struct directory : public io_component {

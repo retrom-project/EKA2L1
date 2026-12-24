@@ -8,6 +8,7 @@
 #include <common/types.h>
 #include <common/virtualmem.h>
 #include <loader/rom.h>
+#include <services/fs/std.h>
 #include <vfs/rpkg_archive.h>
 #include <vfs/vfs.h>
 
@@ -568,7 +569,8 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         REQUIRE(names.count("rootfile.txt") == 1);
     }
 
-    // 4. get_raw_path materializes DEFLATE entry to physical overlay cleanly
+    // 4. get_raw_path materializes DEFLATE entry cleanly, rejects corrupt CRC without leaving partial files,
+    // and preserves canonical/existing directory casing instead of creating duplicate uppercase folders.
     {
         const auto raw_p = io.get_raw_path(eka2l1::guest_path{u"Z:\\resource\\versions\\sw.txt"});
         REQUIRE(raw_p.has_value());
@@ -576,6 +578,47 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         std::ifstream ifs(raw_p->utf8(), std::ios::binary);
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         REQUIRE(content == "RM-409");
+    }
+    {
+        const auto bad_raw = io.get_raw_path(eka2l1::guest_path{u"Z:\\resource\\data\\badcrc.bin"});
+        REQUIRE_FALSE(bad_raw.has_value());
+        REQUIRE_FALSE(eka2l1::common::exists(eka2l1::host_path{eka2l1::add_path(zroot, "rm-409/resource/data/badcrc.bin")}));
+        auto bad_again = io.open_file(eka2l1::guest_path{u"Z:\\resource\\data\\badcrc.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(bad_again != nullptr);
+        std::uint8_t buf[6]{};
+        REQUIRE(bad_again->read_file(buf, 1, 6) == 0);
+    }
+    {
+        // Pre-create lowercase sys/bin and verify uppercase ROM get_raw_path folds into it.
+        eka2l1::common::create_directories(eka2l1::host_path{eka2l1::add_path(zroot, "rm-409/sys/bin")});
+        const auto folded = io.get_raw_path(eka2l1::guest_path{u"Z:\\SYS\\BIN\\ROM_ONLY.DLL"});
+        REQUIRE(folded.has_value());
+        REQUIRE_FALSE(eka2l1::common::exists(eka2l1::host_path{eka2l1::add_path(zroot, "rm-409/SYS")}));
+    }
+
+    // 5. entry_info propagates Central Directory 0x5953 cached UIDs so EFSRV build_symbian_entry
+    // avoids opening/inflating ROFS entries (proven via corrupt-CRC entry rofs_cached_uid.dll).
+    {
+        auto cached_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_cached_uid.dll"});
+        REQUIRE(cached_info.has_value());
+        REQUIRE(cached_info->has_cached_uids);
+        REQUIRE(cached_info->cached_uids == std::array<std::uint32_t, 3>{ 0x10000079U, 0x1000008DU, 0x20003333U });
+
+        eka2l1::epoc::fs::entry sym_entry{};
+        eka2l1::epoc::fs::build_symbian_entry_from_emulator_entry(&io, *cached_info, sym_entry);
+        REQUIRE(sym_entry.uid1 == 0x10000079U);
+        REQUIRE(sym_entry.uid2 == 0x1000008DU);
+        REQUIRE(sym_entry.uid3 == 0x20003333U);
+
+        auto no_uid_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\rofs_wrong_uid.dll"});
+        REQUIRE(no_uid_info.has_value());
+        REQUIRE(no_uid_info->has_cached_uids);
+        REQUIRE(no_uid_info->cached_uids == std::array<std::uint32_t, 3>{ 0U, 0U, 0U });
+        eka2l1::epoc::fs::entry sym_no_uid{};
+        eka2l1::epoc::fs::build_symbian_entry_from_emulator_entry(&io, *no_uid_info, sym_no_uid);
+        REQUIRE(sym_no_uid.uid1 == 0U);
+        REQUIRE(sym_no_uid.uid2 == 0U);
+        REQUIRE(sym_no_uid.uid3 == 0U);
     }
 
 #if !EKA2L1_PLATFORM(WIN32)
@@ -644,6 +687,73 @@ TEST_CASE("rom_loader_transparent_gzip_and_path_pointer", "vfs") {
     // Truncated gzip ROM must fail cleanly
     REQUIRE_FALSE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{corrupt_path}, buf, sz, cap));
     REQUIRE(buf == nullptr);
+
+    // Trailing non-gzip garbage after a valid gzip member must fail cleanly
+    {
+        const std::string trailing_path = eka2l1::add_path(root, "trailing.rom");
+        std::ofstream f(trailing_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(rom_gz.data()), static_cast<std::streamsize>(rom_gz.size()));
+        const char junk[4] = { 'B', 'A', 'D', '!' };
+        f.write(junk, sizeof(junk));
+        f.close();
+        REQUIRE_FALSE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{trailing_path}, buf, sz, cap));
+        REQUIRE(buf == nullptr);
+    }
+
+    // Multi-member gzip ROM must inflate cleanly
+    {
+        const std::size_t split = rom_img.size() / 2;
+        const auto gz_a = gzip_compress(std::vector<std::uint8_t>(rom_img.begin(), rom_img.begin() + split));
+        const auto gz_b = gzip_compress(std::vector<std::uint8_t>(rom_img.begin() + split, rom_img.end()));
+        const std::string multi_path = eka2l1::add_path(root, "multi.rom");
+        std::ofstream f(multi_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(gz_a.data()), static_cast<std::streamsize>(gz_a.size()));
+        f.write(reinterpret_cast<const char *>(gz_b.data()), static_cast<std::streamsize>(gz_b.size()));
+        f.close();
+        REQUIRE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{multi_path}, buf, sz, cap));
+        REQUIRE(sz == rom_img.size());
+        REQUIRE(std::memcmp(buf, rom_img.data(), sz) == 0);
+        eka2l1::common::unmap_memory(buf, cap);
+    }
+
+    // Single-member gzip ROM whose 8-byte trailer straddles the 256 KiB chunk boundary must NOT double cap
+    {
+        // Build an incompressible payload (~250 KiB) and pad gzip FEXTRA so total gzip size is
+        // 256 KiB + 3 bytes — placing the 8-byte gzip trailer directly across the 256 KiB chunk boundary.
+        std::vector<std::uint8_t> big_payload(250 * 1024);
+        std::uint32_t rng = 0x12345678U;
+        for (auto &b : big_payload) {
+            rng = rng * 1664525U + 1013904223U;
+            b = static_cast<std::uint8_t>(rng >> 24);
+        }
+        auto big_gz = gzip_compress(big_payload);
+        const std::size_t rem = big_gz.size() % (256 * 1024);
+        const std::size_t need = (rem <= 3) ? (3 - rem) : (256 * 1024 + 3 - rem);
+        REQUIRE(need >= 2 && need <= 65537);
+        {
+            std::vector<std::uint8_t> shifted;
+            shifted.reserve(big_gz.size() + need);
+            shifted.insert(shifted.end(), big_gz.begin(), big_gz.begin() + 10);
+            shifted[3] |= 0x04; // FEXTRA
+            const std::uint16_t xlen = static_cast<std::uint16_t>(need - 2);
+            shifted.push_back(static_cast<std::uint8_t>(xlen & 0xFF));
+            shifted.push_back(static_cast<std::uint8_t>((xlen >> 8) & 0xFF));
+            shifted.insert(shifted.end(), xlen, 0);
+            shifted.insert(shifted.end(), big_gz.begin() + 10, big_gz.end());
+            big_gz = std::move(shifted);
+        }
+        REQUIRE((big_gz.size() % (256 * 1024)) == 3);
+        const std::string straddle_path = eka2l1::add_path(root, "straddle.rom");
+        {
+            std::ofstream f(straddle_path, std::ios::binary);
+            f.write(reinterpret_cast<const char *>(big_gz.data()), static_cast<std::streamsize>(big_gz.size()));
+        }
+        REQUIRE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{straddle_path}, buf, sz, cap));
+        REQUIRE(sz == big_payload.size());
+        REQUIRE(cap == big_payload.size()); // Exact ISIZE allocation — zero 2x doubling!
+        REQUIRE(std::memcmp(buf, big_payload.data(), sz) == 0);
+        eka2l1::common::unmap_memory(buf, cap);
+    }
 
     eka2l1::common::delete_folder(eka2l1::host_path{root});
 }
