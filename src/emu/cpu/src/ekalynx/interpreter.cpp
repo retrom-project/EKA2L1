@@ -426,7 +426,7 @@ namespace eka2l1::arm {
             void execute(instruction op, std::uint32_t pc, unsigned size);
 
         public:
-            explicit interpreter(exclusive_monitor* monitor, bool enable_jit = true, std::uint32_t hot_threshold = 16)
+            explicit interpreter(exclusive_monitor* monitor, bool enable_jit = true, std::uint32_t hot_threshold = 128)
                 : monitor_(monitor) {
                 js_.owner = this;
                 state_.cpsr = 0x10;
@@ -449,6 +449,79 @@ namespace eka2l1::arm {
                 retired_ = 0;
                 bool skip_jit_once = false;
                 while (!stopped_ && retired_ < budget) {
+                    if (!skip_jit_once && jit_.enabled() && (budget - retired_) >= 32u && !(state_.cpsr & 0x200u)) {
+                        std::uint64_t batch_dispatches = 0;
+                        std::uint64_t batch_executed = 0;
+                        while (!stopped_.load(std::memory_order_relaxed)) {
+                            const std::uint32_t rem = budget - retired_;
+                            if (rem < 32u || (state_.cpsr & 0x200u))
+                                break;
+                            const bool j_thumb = (state_.cpsr & T) != 0;
+                            const auto j_pc = state_.get_pc() & (j_thumb ? ~1u : ~3u);
+                            std::uint32_t slot = jit_.lookup_l1(j_pc, j_thumb, asid_);
+                            if (slot == 0) [[unlikely]] {
+                                if (!j_thumb && !(j_pc & 3u)) {
+                                    const auto page = j_pc & ~4095u;
+                                    const auto idx = tlb_idx(j_pc);
+                                    const auto& ee = etlb_[idx];
+                                    const auto& fe = ftlb_[idx];
+                                    if (ee.execute_addr == page && ((j_pc + 7u) & ~4095u) == fe.read_addr) {
+                                        const auto* p = ee.host_base + (j_pc & 4095u);
+                                        std::uint32_t insn, target;
+                                        std::memcpy(&insn, p, 4);
+                                        if (insn == 0xe51ff004u) {
+                                            std::memcpy(&target, p + 4, 4);
+                                            ++retired_;
+                                            exchange(target);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if (jit_.is_rejected(j_pc, j_thumb))
+                                    break;
+                                if (!jit_.bump_hot(j_pc, j_thumb, 1u))
+                                    break;
+                                const auto base = j_pc & ~4095u;
+                                const auto& ee = etlb_[tlb_idx(base)];
+                                if (ee.execute_addr != base)
+                                    break;
+                                auto& cp = lookup_page(base >> 12, j_thumb);
+                                if (j_thumb) {
+                                    if (!cp.thumb_ops)
+                                        decode_thumb_page_slot(cp, base);
+                                    if (!cp.thumb_ops
+                                        || cp.thumb_ops[(j_pc & 4095u) >> 1].kind == thumb::code::lut_loop)
+                                        break;
+                                } else {
+                                    if (!cp.arm_ops)
+                                        decode_arm_page_slot(cp, base);
+                                    if (!cp.arm_ops)
+                                        break;
+                                    const auto& first_op = cp.arm_ops[(j_pc & 4095u) >> 2];
+                                    if (first_op.cond >= 16 || first_op.code == arm_code::svc)
+                                        break;
+                                }
+                                slot = jit_.lookup_or_compile(j_pc, j_thumb, asid_, ee.host_base,
+                                    cp.arm_ops.get(), cp.thumb_ops.get(), is_read_only, is_shared_rom);
+                                if (slot == 0)
+                                    break;
+                            }
+                            const std::uint32_t slice = std::min(rem, 16384u);
+                            const std::uint32_t done = jit_.dispatch_fast(slot, &js_, slice);
+                            retired_ += done;
+                            ++batch_dispatches;
+                            batch_executed += done;
+                            if (js_.exit_flag || done == 0) [[unlikely]] {
+                                skip_jit_once = true;
+                                break;
+                            }
+                        }
+                        if (batch_dispatches)
+                            jit_.record_dispatch_batch(batch_dispatches, batch_executed);
+                        if (stopped_.load(std::memory_order_relaxed) || retired_ >= budget)
+                            break;
+                    }
+
                     const bool thumb = state_.cpsr & T;
                     const auto pc = state_.get_pc() & (thumb ? ~1u : ~3u);
                     state_.set_pc(pc);
@@ -471,63 +544,14 @@ namespace eka2l1::arm {
                             }
                         }
                         const std::uint32_t rem = budget - retired_;
-                        bool jit_rejected_here = false;
-                        if (!skip_jit_once && jit_.enabled() && rem >= 32u) {
-                            std::uint32_t slot = jit_.lookup_l1(pc, thumb, asid_);
-                            if (slot == 0 && jit_.bump_hot(pc, thumb)) {
-                                const auto base = pc & ~4095u;
-                                const auto& ee = etlb_[tlb_idx(base)];
-                                if (ee.execute_addr == base) {
-                                    auto& cp = lookup_page(base >> 12, thumb);
-                                    if (thumb) {
-                                        if (!cp.thumb_ops)
-                                            decode_thumb_page_slot(cp, base);
-                                    } else {
-                                        if (!cp.arm_ops)
-                                            decode_arm_page_slot(cp, base);
-                                    }
-                                    if (thumb ? static_cast<bool>(cp.thumb_ops) : static_cast<bool>(cp.arm_ops)) {
-                                        slot = jit_.lookup_or_compile(pc, thumb, asid_, ee.host_base,
-                                            cp.arm_ops.get(), cp.thumb_ops.get(), is_read_only, is_shared_rom);
-                                    }
-                                }
-                            }
-                            if (slot == jit_runtime::REJECTED_SLOT) {
-                                jit_rejected_here = true;
-                            } else if (slot != 0) {
-                                const std::uint32_t slice = std::min(rem, 16384u);
-                                const std::uint32_t done = jit_.dispatch(slot, &js_, slice);
-                                retired_ += done;
-                                if (js_.exit_flag) {
-                                    skip_jit_once = true;
-                                    if (done > 0)
-                                        continue;
-                                } else if (done > 0) {
-                                    continue;
-                                }
-                            }
-                        }
                         const bool single_step_bail = skip_jit_once;
                         skip_jit_once = false;
                         const auto before = retired_;
                         std::uint32_t tier0_slice;
 #if defined(__EMSCRIPTEN__)
-                        if (single_step_bail) {
-                            tier0_slice = 1u;
-                        } else if (jit_rejected_here && rem >= 32u) {
-                            const auto base = pc & ~4095u;
-                            auto& cp = lookup_page(base >> 12, thumb);
-                            const bool is_bulk = thumb
-                                ? (cp.thumb_ops && cp.thumb_ops[(pc & 4095u) >> 1].kind == thumb::code::lut_loop)
-                                : (cp.arm_ops && (cp.arm_ops[(pc & 4095u) >> 2].cond == 16
-                                    || cp.arm_ops[(pc & 4095u) >> 2].cond == 17));
-                            tier0_slice = is_bulk ? std::min(rem, 16384u) : 1u;
-                        } else {
-                            tier0_slice = std::min(rem, 16384u);
-                        }
+                        tier0_slice = single_step_bail ? 1u : std::min(rem, 16384u);
 #else
                         (void)single_step_bail;
-                        (void)jit_rejected_here;
                         tier0_slice = std::min(rem, 256u);
 #endif
                         const auto limit = before + tier0_slice;
@@ -903,12 +927,9 @@ namespace eka2l1::arm {
                     return false;
                 if (target_cur && (target_cur->cond == 16 || target_cur->cond == 17))
                     return false;
-                const auto s = jit_.lookup_l1(target_pc, false, asid_);
-                if (s == jit_runtime::REJECTED_SLOT)
-                    return false;
-                if (s != 0)
+                if (jit_.lookup_l1(target_pc, false, asid_) != 0)
                     return true;
-                return backward && jit_.bump_hot(target_pc, false);
+                return backward && !jit_.is_rejected(target_pc, false) && jit_.bump_hot(target_pc, false, 16u);
             };
             while (remaining) {
                 const auto* decoded = cur;
@@ -1189,8 +1210,7 @@ namespace eka2l1::arm {
                         return;
                     const auto target = regs[15];
                     if (jit_.enabled() && remaining >= 32u) {
-                        const auto s = jit_.lookup_l1(target, false, asid_);
-                        if (s != 0 && s != jit_runtime::REJECTED_SLOT)
+                        if (jit_.lookup_l1(target, false, asid_) != 0)
                             return;
                     }
                     if (target == next_pc && page_gen_ == gen) [[likely]] {
@@ -1774,9 +1794,8 @@ namespace eka2l1::arm {
                 continue;
             do_jump_arm: {
                 if (jit_.enabled() && remaining >= 32u) {
-                    const auto s = jit_.lookup_l1(jump_target, false, asid_);
-                    if ((s != 0 && s != jit_runtime::REJECTED_SLOT)
-                        || (s == 0 && jit_.bump_hot(jump_target, false))) {
+                    if (jit_.lookup_l1(jump_target, false, asid_) != 0
+                        || (!jit_.is_rejected(jump_target, false) && jit_.bump_hot(jump_target, false, 1u))) {
                         retired_ = budget - remaining + 1;
                         state_.cpsr = flags;
                         state_.set_pc(jump_target);
@@ -1871,12 +1890,9 @@ namespace eka2l1::arm {
                     return false;
                 if (target_idx < 2048u && ops[target_idx].kind == thumb::code::lut_loop)
                     return false;
-                const auto s = jit_.lookup_l1(target_pc, true, asid_);
-                if (s == jit_runtime::REJECTED_SLOT)
-                    return false;
-                if (s != 0)
+                if (jit_.lookup_l1(target_pc, true, asid_) != 0)
                     return true;
-                return backward && jit_.bump_hot(target_pc, true);
+                return backward && !jit_.is_rejected(target_pc, true) && jit_.bump_hot(target_pc, true, 16u);
             };
             while (index < 2048 && remaining) {
                 const auto op = ops[index];
@@ -2545,9 +2561,8 @@ namespace eka2l1::arm {
                 continue;
             do_jump_thumb: {
                 if (jit_.enabled() && remaining >= 32u) {
-                    const auto s = jit_.lookup_l1(jump_target, true, asid_);
-                    if ((s != 0 && s != jit_runtime::REJECTED_SLOT)
-                        || (s == 0 && jit_.bump_hot(jump_target, true))) {
+                    if (jit_.lookup_l1(jump_target, true, asid_) != 0
+                        || (!jit_.is_rejected(jump_target, true) && jit_.bump_hot(jump_target, true, 1u))) {
                         base = jump_target & ~4095u;
                         index = (jump_target - base) >> 1;
                         goto done;

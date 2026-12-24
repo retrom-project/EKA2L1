@@ -11,6 +11,7 @@
 #include <common/virtualmem_web.h>
 #include <cpu/arm_factory.h>
 #include <cpu/arm_interface.h>
+#include <cpu/ekalynx.h>
 #include <drivers/itc.h>
 #include <kernel/kernel.h>
 #include <kernel/process.h>
@@ -1460,6 +1461,8 @@ extern "C" {
         if (auto *ogl = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(st->graphics.get())) {
             gfx_busy_us = ogl->web_gfx_busy_us();
         }
+        eka2l1::arm::ekalynx_jit_stats jstats {};
+        eka2l1::arm::get_ekalynx_jit_stats(jstats);
 
         std::ostringstream out;
         out << "{\"initialized\":true"
@@ -1497,6 +1500,19 @@ extern "C" {
             << ",\"presentWaitUs\":" << st->present_wait_us.load(std::memory_order_relaxed)
             << ",\"presentSubmitUs\":" << st->present_submit_us.load(std::memory_order_relaxed)
             << ",\"gfxBusyUs\":" << gfx_busy_us << "}"
+            << ",\"jit\":{\"supported\":" << (jstats.supported ? "true" : "false")
+            << ",\"compiledRegions\":" << jstats.compiled_regions
+            << ",\"activeRegions\":" << jstats.active_regions
+            << ",\"compiledArm\":" << jstats.compiled_arm
+            << ",\"compiledThumb\":" << jstats.compiled_thumb
+            << ",\"compileFail\":" << jstats.compile_fail
+            << ",\"compileReject\":" << jstats.compile_reject
+            << ",\"compileTimeUs\":" << jstats.compile_time_us
+            << ",\"dispatches\":" << jstats.dispatches
+            << ",\"jitInstructions\":" << jstats.jit_instructions
+            << ",\"invalidations\":" << jstats.invalidations
+            << ",\"evictions\":" << jstats.evictions
+            << ",\"wasmBytes\":" << jstats.wasm_bytes << "}"
             << "}";
 
         eka2l1::web::g_stats_json_cache = out.str();

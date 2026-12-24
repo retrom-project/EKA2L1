@@ -41,13 +41,17 @@ namespace eka2l1::arm::ekalynx {
         dynamic_exit,
     };
 
+    inline constexpr std::uint8_t INSN_INFO_CALL = 1u << 0;
+    inline constexpr std::uint8_t INSN_INFO_MAY_EXIT = 1u << 1;
+    inline constexpr std::uint8_t INSN_INFO_TERM_BRANCH = 1u << 2;
+
     struct jit_insn {
         std::uint32_t bits {};
         std::uint16_t idx {};
         std::uint8_t op {};         // ekalynx::opcode (ARM) or thumb::code (Thumb)
         std::uint8_t cond { 14 };   // ARM cond (0..15) or Thumb branch cond
         std::uint8_t live_after { FLAG_ALL };
-        std::uint8_t info {};       // bit 0 = arm BL/call, bit 1 = can_fault_or_exit
+        std::uint8_t info {};       // INSN_INFO_* flags
     };
 
     struct jit_bb {
@@ -477,7 +481,10 @@ namespace eka2l1::arm::ekalynx {
 
         if (is_bulk(entry_idx))
             return false;
-        const auto first_ins = decode(read_word(entry_idx), false);
+        const auto first_word = read_word(entry_idx);
+        if (first_word == 0xe51ff004u)
+            return false; // ARM import PLT stub handled inline in run()
+        const auto first_ins = decode(first_word, false);
         if (!arm_is_lowerable(first_ins))
             return false;
 
@@ -608,6 +615,7 @@ namespace eka2l1::arm::ekalynx {
                         ji.info |= 1u;
 
                     if (ins.condition == 14) {
+                        ji.info |= INSN_INFO_TERM_BRANCH;
                         if (static_cast<std::uint32_t>(target_idx) < 1024u && reg.idx_to_bb[target_idx] != 0xff) {
                             bb.term = bb_term_kind::jump_bb;
                             bb.succ_taken = reg.idx_to_bb[target_idx];
@@ -620,6 +628,7 @@ namespace eka2l1::arm::ekalynx {
                         ended = true;
                         break;
                     } else if (static_cast<std::uint32_t>(target_idx) < 1024u && reg.idx_to_bb[target_idx] != 0xff) {
+                        ji.info |= INSN_INFO_TERM_BRANCH;
                         bb.term = bb_term_kind::cond_bb;
                         bb.term_cond = ins.condition;
                         bb.term_is_call = is_call;
@@ -641,7 +650,7 @@ namespace eka2l1::arm::ekalynx {
             }
             bb.insn_count = static_cast<std::uint16_t>(count);
             if (!ended) {
-                if (idx < 1024u && reg.idx_to_bb[idx] != 0xff) {
+                if (count > 0 && idx < 1024u && reg.idx_to_bb[idx] != 0xff) {
                     bb.term = bb_term_kind::jump_bb;
                     bb.succ_taken = reg.idx_to_bb[idx];
                 } else {
@@ -653,10 +662,19 @@ namespace eka2l1::arm::ekalynx {
 
         if (reg.bbs[0].insn_count == 0)
             return false;
-        // Avoid wasting JIT slots on 1-instruction pure external jumps in normal execution.
-        if (!allow_single_insn && reg.num_bbs == 1 && reg.total_insns == 1
-            && (reg.bbs[0].term == bb_term_kind::direct_exit || reg.bbs[0].term == bb_term_kind::fallthrough_exit)) {
-            return false;
+        // Avoid wasting JIT slots on tiny non-loop snippets/thunks in normal execution.
+        if (!allow_single_insn && reg.total_insns <= 3u) {
+            bool has_loop = false;
+            for (std::uint32_t bi = 0; bi < reg.num_bbs; ++bi) {
+                const auto &bb = reg.bbs[bi];
+                if ((bb.succ_taken != 0xff && bb.succ_taken <= bi)
+                    || (bb.succ_fall != 0xff && bb.succ_fall <= bi)) {
+                    has_loop = true;
+                    break;
+                }
+            }
+            if (!has_loop)
+                return false;
         }
 
         // Pass 3: Inter-BB backward NZCV flag liveness analysis (4 bits x <=24 BBs).
@@ -727,14 +745,14 @@ namespace eka2l1::arm::ekalynx {
         using enum thumb::code;
         if (op.kind != other)
             return op.kind != lut_loop;
-        // Also support high-reg MOV involving PC (0x46xx): mov pc, rN and mov rD, pc!
-        if ((half & 0xff00u) == 0x4600u) {
+        // Also support high-reg MOV (0x46xx) and ADD (0x44xx) involving PC!
+        if ((half & 0xff00u) == 0x4600u || (half & 0xff00u) == 0x4400u) {
             const unsigned rd = (half & 7u) | ((half >> 4) & 8u);
             const unsigned rs = (half >> 3) & 15u;
             if (rd == 15 && rs != 15)
-                return true; // mov pc, rs
+                return true; // mov/add pc, rs
             if (rs == 15 && rd != 15)
-                return true; // mov rd, pc
+                return true; // mov/add rd, pc
         }
         return false;
     }
@@ -752,7 +770,8 @@ namespace eka2l1::arm::ekalynx {
         case multi_load:
             return op.dst != 0; // pops PC!
         case other:
-            return ((half & 0xff00u) == 0x4600u) && (((half & 7u) | ((half >> 4) & 8u)) == 15);
+            return (((half & 0xff00u) == 0x4600u || (half & 0xff00u) == 0x4400u)
+                && (((half & 7u) | ((half >> 4) & 8u)) == 15));
         default:
             return false;
         }
@@ -1009,6 +1028,15 @@ namespace eka2l1::arm::ekalynx {
                 const unsigned rs = (half >> 3) & 15u;
                 if (rd == 15) reg.use_reg(rs);
                 else reg.write_reg(rd);
+            } else if ((half & 0xff00u) == 0x4400u) {
+                const unsigned rd = (half & 7u) | ((half >> 4) & 8u);
+                const unsigned rs = (half >> 3) & 15u;
+                if (rd == 15) {
+                    reg.use_reg(rs);
+                } else {
+                    reg.use_reg(rd);
+                    reg.write_reg(rd);
+                }
             }
             break;
         default:
@@ -1083,9 +1111,22 @@ namespace eka2l1::arm::ekalynx {
                         }
                     }
                     // Out-of-page conditional branch -> inline early exit!
-                } else if (op.kind == thumb::code::call_hi && idx == 2047u) {
+                } else if (op.kind == thumb::code::call_hi) {
                     // Guard call_hi at page offset 0xffe: do not read past page end!
-                    break;
+                    if (idx == 2047u)
+                        break;
+                    const auto h2 = read_half(idx + 1);
+                    const auto op2 = thumb::decode(h2);
+                    if (op2.kind == thumb::code::call_lo) {
+                        if (step + 1 < JIT_MAX_BB_INSNS && !is_bulk(idx + 1) && reg.idx_to_bb[idx + 1] == 0xff) {
+                            const std::int32_t hi = static_cast<std::int32_t>(((op.lhs << 8) | op.rhs) << 21) >> 21;
+                            const std::uint32_t lo = (static_cast<std::uint32_t>(op2.lhs) << 8) | op2.rhs;
+                            const std::int32_t target = static_cast<std::int32_t>(idx) + 2 + (hi << 11) + static_cast<std::int32_t>(lo);
+                            if (static_cast<std::uint32_t>(target) < 2048u)
+                                add_leader(static_cast<std::uint32_t>(target));
+                        }
+                        break; // call_lo terminates this BB
+                    }
                 } else if (thumb_is_uncond_terminator(h, op)) {
                     break;
                 }
@@ -1148,6 +1189,7 @@ namespace eka2l1::arm::ekalynx {
                 ++count;
 
                 if (op.kind == thumb::code::branch) {
+                    ji.info |= INSN_INFO_TERM_BRANCH;
                     const auto off = static_cast<std::int32_t>(((op.lhs << 8) | op.rhs) << 21) >> 21;
                     const auto target_idx = static_cast<std::int32_t>(idx) + 2 + off;
                     if (static_cast<std::uint32_t>(target_idx) < 2048u && reg.idx_to_bb[target_idx] != 0xff) {
@@ -1162,6 +1204,7 @@ namespace eka2l1::arm::ekalynx {
                 } else if (op.kind == thumb::code::branch_cond) {
                     const auto target_idx = static_cast<std::int32_t>(idx) + 2 + static_cast<std::int8_t>(op.rhs);
                     if (static_cast<std::uint32_t>(target_idx) < 2048u && reg.idx_to_bb[target_idx] != 0xff) {
+                        ji.info |= INSN_INFO_TERM_BRANCH;
                         bb.term = bb_term_kind::cond_bb;
                         bb.term_cond = op.dst;
                         bb.succ_taken = reg.idx_to_bb[target_idx];
@@ -1179,6 +1222,29 @@ namespace eka2l1::arm::ekalynx {
                     bb.exit_fall_pc = page_base + 4096u;
                     ended = true;
                     break;
+                } else if (op.kind == thumb::code::call_lo) {
+                    if (count >= 2 && reg.insns[pos - 1].op == static_cast<std::uint8_t>(thumb::code::call_hi)
+                        && reg.insns[pos - 1].idx + 1u == idx) {
+                        const auto prev_op = thumb::decode(static_cast<std::uint16_t>(reg.insns[pos - 1].bits));
+                        const std::int32_t hi = static_cast<std::int32_t>(((prev_op.lhs << 8) | prev_op.rhs) << 21) >> 21;
+                        const std::uint32_t lo = (static_cast<std::uint32_t>(op.lhs) << 8) | op.rhs;
+                        const std::int32_t target_idx = static_cast<std::int32_t>(idx - 1u) + 2 + (hi << 11) + static_cast<std::int32_t>(lo);
+                        ji.info |= INSN_INFO_TERM_BRANCH | INSN_INFO_CALL;
+                        if (static_cast<std::uint32_t>(target_idx) < 2048u && reg.idx_to_bb[target_idx] != 0xff) {
+                            bb.term = bb_term_kind::jump_bb;
+                            bb.succ_taken = reg.idx_to_bb[target_idx];
+                            bb.term_is_call = true;
+                        } else {
+                            bb.term = bb_term_kind::direct_exit;
+                            bb.exit_taken_pc = page_base + static_cast<std::uint32_t>(target_idx * 2);
+                            bb.term_is_call = true;
+                        }
+                        ended = true;
+                        break;
+                    }
+                    bb.term = bb_term_kind::dynamic_exit;
+                    ended = true;
+                    break;
                 } else if (thumb_is_uncond_terminator(h, op)) {
                     bb.term = bb_term_kind::dynamic_exit;
                     ended = true;
@@ -1188,7 +1254,7 @@ namespace eka2l1::arm::ekalynx {
             }
             bb.insn_count = static_cast<std::uint16_t>(count);
             if (!ended) {
-                if (idx < 2048u && reg.idx_to_bb[idx] != 0xff) {
+                if (count > 0 && idx < 2048u && reg.idx_to_bb[idx] != 0xff) {
                     bb.term = bb_term_kind::jump_bb;
                     bb.succ_taken = reg.idx_to_bb[idx];
                 } else {
@@ -1200,9 +1266,18 @@ namespace eka2l1::arm::ekalynx {
 
         if (reg.bbs[0].insn_count == 0)
             return false;
-        if (!allow_single_insn && reg.num_bbs == 1 && reg.total_insns == 1
-            && (reg.bbs[0].term == bb_term_kind::direct_exit || reg.bbs[0].term == bb_term_kind::fallthrough_exit)) {
-            return false;
+        if (!allow_single_insn && reg.total_insns <= 3u) {
+            bool has_loop = false;
+            for (std::uint32_t bi = 0; bi < reg.num_bbs; ++bi) {
+                const auto &bb = reg.bbs[bi];
+                if ((bb.succ_taken != 0xff && bb.succ_taken <= bi)
+                    || (bb.succ_fall != 0xff && bb.succ_fall <= bi)) {
+                    has_loop = true;
+                    break;
+                }
+            }
+            if (!has_loop)
+                return false;
         }
 
         // Pass 3: Inter-BB backward NZCV flag liveness analysis.

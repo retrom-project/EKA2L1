@@ -73,25 +73,37 @@ namespace eka2l1::arm::ekalynx {
     // Total linear-memory footprint is ~200 KB (fixed tables, zero per-compile heap churn).
     class jit_runtime {
     public:
-        static constexpr std::uint32_t MAX_SLOTS = 2048;
-        static constexpr std::uint32_t L1_BITS = 12;
+        static constexpr std::uint32_t MAX_SLOTS = 4096;
+        static constexpr std::uint32_t L1_BITS = 13;
         static constexpr std::uint32_t L1_COUNT = 1u << L1_BITS;
         static constexpr std::uint32_t L1_MASK = L1_COUNT - 1u;
-        static constexpr std::uint32_t HOT_BITS = 12;
+        static constexpr std::uint32_t HOT_BITS = 13;
         static constexpr std::uint32_t HOT_COUNT = 1u << HOT_BITS;
         static constexpr std::uint32_t HOT_MASK = HOT_COUNT - 1u;
-        static constexpr std::uint32_t HASH_COUNT = 4096;
+        static constexpr std::uint32_t REJECT_BITS = 12;
+        static constexpr std::uint32_t REJECT_COUNT = 1u << REJECT_BITS;
+        static constexpr std::uint32_t REJECT_MASK = REJECT_COUNT - 1u;
+        static constexpr std::uint32_t HASH_COUNT = 8192;
         static constexpr std::uint32_t HASH_MASK = HASH_COUNT - 1u;
         static constexpr std::uint32_t PAGE_HASH_COUNT = 2048;
         static constexpr std::uint32_t PAGE_HASH_MASK = PAGE_HASH_COUNT - 1u;
-        static constexpr std::uint32_t REJECTED_SLOT = 0xffffffffu;
         static constexpr std::uint32_t INVALID_IDX = 0xffffffffu;
 
         struct l1_entry {
             std::uint32_t pc_thumb {};
             std::uint32_t asid {};
-            std::uint32_t fn_slot {}; // wasmTable slot, 0 = empty, REJECTED_SLOT = non-compilable
+            std::uint32_t fn_slot {}; // wasmTable slot (0 = empty)
             std::uint32_t epoch_rom {}; // (epoch << 1) | is_rom
+        };
+
+        struct hot_entry {
+            std::uint32_t pc_thumb {};
+            std::uint32_t count {};
+        };
+
+        struct reject_entry {
+            std::uint32_t pc_thumb {};
+            std::uint32_t epoch {};
         };
 
         struct region_entry {
@@ -119,15 +131,18 @@ namespace eka2l1::arm::ekalynx {
         [[gnu::always_inline]] inline std::uint32_t hot_threshold() const { return hot_threshold_; }
 
         [[gnu::always_inline]] static constexpr std::uint32_t l1_hash(std::uint32_t pc_thumb) {
-            return ((pc_thumb >> 1) ^ (pc_thumb >> 13)) & L1_MASK;
+            return (pc_thumb * 2654435761u) >> (32u - L1_BITS);
         }
 
         [[gnu::always_inline]] static constexpr std::uint32_t hot_hash(std::uint32_t pc_thumb) {
-            return ((pc_thumb >> 1) ^ (pc_thumb >> 13)) & HOT_MASK;
+            return (pc_thumb * 2246822519u) >> (32u - HOT_BITS);
         }
 
-        // Fast direct-mapped L1 lookup: returns wasmTable slot (> 0 and != REJECTED_SLOT) on hit,
-        // REJECTED_SLOT if cached non-compilable, or 0 on miss.
+        [[gnu::always_inline]] static constexpr std::uint32_t reject_hash(std::uint32_t pc_thumb) {
+            return (pc_thumb * 3266489917u) >> (32u - REJECT_BITS);
+        }
+
+        // Fast direct-mapped L1 lookup: returns wasmTable slot (> 0) on hit, or 0 on miss.
         [[gnu::always_inline]] inline std::uint32_t lookup_l1(std::uint32_t pc, bool thumb, std::uint32_t asid) const {
             const std::uint32_t key = pc | static_cast<std::uint32_t>(thumb);
             const auto &e = l1_[l1_hash(key)];
@@ -136,29 +151,49 @@ namespace eka2l1::arm::ekalynx {
             return 0;
         }
 
-        // Fast bump of hotness counter; returns true when entry is ready for Tier-1 compilation.
-        [[gnu::always_inline]] inline bool bump_hot(std::uint32_t pc, bool thumb) {
-            const std::uint32_t h = hot_hash(pc | static_cast<std::uint32_t>(thumb));
-            auto &c = hot_counts_[h];
-            if (c < 255)
-                ++c;
-            return c >= hot_threshold_;
+        // Fast check whether pc was recently rejected (e.g. SVC, bulk loop, tiny non-loop thunk).
+        [[gnu::always_inline]] inline bool is_rejected(std::uint32_t pc, bool thumb) const {
+            const std::uint32_t key = pc | static_cast<std::uint32_t>(thumb);
+            const auto &r = reject_cache_[reject_hash(key)];
+            return r.pc_thumb == key && r.epoch == reject_epoch_;
+        }
+
+        // Fast tagged weighted hotness bump; returns true only when THIS exact pc reaches hot_threshold_.
+        [[gnu::always_inline]] inline bool bump_hot(std::uint32_t pc, bool thumb, std::uint32_t weight = 1u) {
+            const std::uint32_t key = pc | static_cast<std::uint32_t>(thumb);
+            auto &he = hot_table_[hot_hash(key)];
+            if (he.pc_thumb != key) {
+                he.pc_thumb = key;
+                he.count = weight;
+                return weight >= hot_threshold_;
+            }
+            if (he.count < hot_threshold_) {
+                he.count += weight;
+            }
+            return he.count >= hot_threshold_;
         }
 
         // Lookup in full region table or compile a new Tier-1 WASM module.
-        // Returns wasmTable slot (> 0 and != REJECTED_SLOT), or 0 if not compiled.
+        // Returns wasmTable slot (> 0), or 0 if not compiled.
         std::uint32_t lookup_or_compile(std::uint32_t pc, bool thumb, std::uint32_t asid,
             const std::uint8_t *host_page, const arm_op *tier0_arm, const thumb::op *tier0_thumb,
             const std::function<bool(std::uint32_t)> &is_read_only,
             const std::function<bool(std::uint32_t)> &is_shared_rom);
 
-        // Execute a compiled Tier-1 region at wasmTable slot.
-        [[gnu::always_inline]] inline std::uint32_t dispatch(std::uint32_t slot, jit_state *js, std::uint32_t slice) {
+        // Execute a compiled Tier-1 region at wasmTable slot (inlined direct call_indirect).
+        [[gnu::always_inline]] inline std::uint32_t dispatch_fast(std::uint32_t slot, jit_state *js, std::uint32_t slice) {
             js->exit_flag = 0;
-            const std::uint32_t executed = call_slot(slot, js, slice);
-            record_dispatch(executed);
-            return executed;
+#if defined(__EMSCRIPTEN__)
+            auto fn = reinterpret_cast<jit_fn_t>(static_cast<std::uintptr_t>(slot));
+            return fn(js, slice);
+#else
+            (void)slot;
+            (void)slice;
+            return 0;
+#endif
         }
+
+        void record_dispatch_batch(std::uint64_t dispatches, std::uint64_t executed);
 
         // Unconditionally invalidate all compiled regions on page across ALL ASIDs.
         [[gnu::always_inline]] inline void invalidate_page(std::uint32_t page_num) {
@@ -179,22 +214,25 @@ namespace eka2l1::arm::ekalynx {
     private:
         std::uint32_t find_region_idx(std::uint32_t pc_thumb, std::uint32_t asid, bool is_rom) const;
         void install_l1(std::uint32_t pc_thumb, std::uint32_t asid, bool is_rom, std::uint32_t slot);
+        void mark_rejected(std::uint32_t pc_thumb, std::uint32_t page_num);
+        void unlink_entry(std::uint32_t eidx);
         void invalidate_page_slow(std::uint32_t page_num);
-        void evict_epoch();
-        std::uint32_t call_slot(std::uint32_t slot, jit_state *js, std::uint32_t slice);
-        void record_dispatch(std::uint32_t executed);
+        void evict_cold_batch();
 
         bool enabled_ { false };
         bool mem_shared_ { false };
         bool any_cached_ { false };
         std::uint32_t mem_max_pages_ { 32768 };
-        std::uint32_t hot_threshold_ { 16 };
+        std::uint32_t hot_threshold_ { 128 };
         std::uint32_t epoch_ { 1 };
+        std::uint32_t reject_epoch_ { 1 };
         std::uint32_t active_count_ { 0 };
         std::uint32_t free_top_ { 0 };
+        std::uint32_t evict_cursor_ { 0 };
 
         std::array<l1_entry, L1_COUNT> l1_ {};
-        std::array<std::uint8_t, HOT_COUNT> hot_counts_ {};
+        std::array<reject_entry, REJECT_COUNT> reject_cache_ {};
+        std::array<hot_entry, HOT_COUNT> hot_table_ {};
         std::array<region_entry, MAX_SLOTS> entries_ {};
         std::array<std::uint32_t, MAX_SLOTS> free_stack_ {};
         std::array<std::uint32_t, HASH_COUNT> hash_heads_ {};

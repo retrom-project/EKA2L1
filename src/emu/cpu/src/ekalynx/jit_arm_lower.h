@@ -14,7 +14,6 @@ namespace eka2l1::arm::ekalynx {
         const auto bits = ji.bits;
         const auto op = static_cast<opcode>(ji.op);
         const std::uint32_t pc = c.reg.base_pc + 4u * ji.idx;
-        const bool is_last = (k + 1 == bb.insn_count);
 
         // If this is the terminating local branch (jump_bb / cond_bb / direct_exit), the BB
         // terminator emits the branch/dispatch after lowering; handle BL/BLX side effects here!
@@ -30,8 +29,7 @@ namespace eka2l1::arm::ekalynx {
                 c.emit_const_exit(bb.exit_taken_pc, k + 1);
                 return;
             }
-            if (is_last && (bb.term == bb_term_kind::jump_bb || bb.term == bb_term_kind::cond_bb
-                    || bb.term == bb_term_kind::direct_exit)) {
+            if (ji.info & INSN_INFO_TERM_BRANCH) {
                 // Handled by BB terminator emitter below (including BL lr write!).
                 return;
             }
@@ -872,6 +870,10 @@ namespace eka2l1::arm::ekalynx {
     inline void lower_arm_bb_terminator(jit_lower_ctx &c, std::uint32_t bi, std::int32_t self_loop_level) {
         auto &e = c.e;
         const auto &bb = c.reg.bbs[bi];
+        if (bb.insn_count == 0) {
+            c.emit_const_exit(bb.exit_fall_pc, 0);
+            return;
+        }
         const auto &last_ji = c.reg.insns[bb.first_pos + bb.insn_count - 1];
         const std::uint32_t last_pc = c.reg.base_pc + 4u * last_ji.idx;
 

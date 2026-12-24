@@ -22,6 +22,6 @@ namespace eka2l1::arm {
     };
 
     std::unique_ptr<core> make_ekalynx_interpreter(exclusive_monitor *monitor);
-    std::unique_ptr<core> make_ekalynx_interpreter(exclusive_monitor *monitor, bool enable_jit, std::uint32_t hot_threshold = 16);
+    std::unique_ptr<core> make_ekalynx_interpreter(exclusive_monitor *monitor, bool enable_jit, std::uint32_t hot_threshold = 128);
     void get_ekalynx_jit_stats(ekalynx_jit_stats &out);
 }

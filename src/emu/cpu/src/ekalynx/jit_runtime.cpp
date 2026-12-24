@@ -87,7 +87,7 @@ namespace eka2l1::arm {
                         }
                     }
 
-                    const POOL_SIZE = 2048;
+                    const POOL_SIZE = 4096;
                     const base = wasmTable.grow(POOL_SIZE);
                     const freeSlots = new Array(POOL_SIZE);
                     for (let i = 0; i < POOL_SIZE; ++i) {
@@ -270,7 +270,8 @@ namespace eka2l1::arm {
             hash_heads_.fill(INVALID_IDX);
             page_heads_.fill(INVALID_IDX);
             page_bloom_.fill(0);
-            hot_counts_.fill(0);
+            hot_table_.fill({});
+            evict_cursor_ = 0;
             for (std::uint32_t i = 0; i < MAX_SLOTS; ++i)
                 free_stack_[i] = MAX_SLOTS - 1u - i;
             free_top_ = MAX_SLOTS;
@@ -280,11 +281,85 @@ namespace eka2l1::arm {
                 epoch_ = 1;
                 l1_.fill({});
             }
+            ++reject_epoch_;
+            if (reject_epoch_ >= 0x7fffffffu) {
+                reject_epoch_ = 1;
+                reject_cache_.fill({});
+            }
         }
 
-        void jit_runtime::evict_epoch() {
-            g_jit_stats.evictions.fetch_add(1, std::memory_order_relaxed);
-            reset_all();
+        void jit_runtime::unlink_entry(std::uint32_t eidx) {
+            auto &ent = entries_[eidx];
+            const bool is_rom = (ent.flags & 1u) != 0;
+            const std::uint32_t hh = region_hash(ent.pc_thumb, ent.asid, is_rom);
+            std::uint32_t *hp = &hash_heads_[hh];
+            while (*hp != INVALID_IDX) {
+                if (*hp == eidx) {
+                    *hp = ent.next_in_hash;
+                    break;
+                }
+                hp = &entries_[*hp].next_in_hash;
+            }
+            const std::uint32_t ph = ent.code_page & PAGE_HASH_MASK;
+            std::uint32_t *pp = &page_heads_[ph];
+            while (*pp != INVALID_IDX) {
+                if (*pp == eidx) {
+                    *pp = ent.next_in_page;
+                    break;
+                }
+                pp = &entries_[*pp].next_in_page;
+            }
+            auto &l1e = l1_[l1_hash(ent.pc_thumb)];
+            if (l1e.fn_slot == ent.wasm_slot) {
+                l1e.fn_slot = 0;
+                l1e.epoch_rom = 0;
+            }
+            auto &he = hot_table_[hot_hash(ent.pc_thumb)];
+            if (he.pc_thumb == ent.pc_thumb)
+                he.count = 0;
+            ent = {};
+            free_stack_[free_top_++] = eidx;
+            --active_count_;
+        }
+
+        void jit_runtime::evict_cold_batch() {
+            static_assert((MAX_SLOTS & (MAX_SLOTS - 1u)) == 0);
+            if (active_count_ == 0)
+                return;
+            std::uint32_t rel_count = 0;
+            // Pass 1: Evict active entries no longer resident in direct-mapped L1 (cold).
+            for (std::uint32_t scanned = 0; scanned < MAX_SLOTS && rel_count < 1024u; ++scanned) {
+                const std::uint32_t i = evict_cursor_;
+                evict_cursor_ = (evict_cursor_ + 1u) & (MAX_SLOTS - 1u);
+                const auto &ent = entries_[i];
+                if (!(ent.flags & 2u))
+                    continue;
+                const auto &l1e = l1_[l1_hash(ent.pc_thumb)];
+                const bool in_l1 = ((l1e.epoch_rom >> 1) == epoch_ && l1e.fn_slot == ent.wasm_slot);
+                if (!in_l1) {
+                    if (ent.wasm_slot != 0)
+                        release_scratch_[rel_count++] = ent.wasm_slot;
+                    unlink_entry(i);
+                }
+            }
+            // Pass 2: If fewer than 512 slots were freed, evict via clock hand until >= 512 freed.
+            for (std::uint32_t scanned = 0; scanned < MAX_SLOTS && rel_count < 512u && active_count_ > 0; ++scanned) {
+                const std::uint32_t i = evict_cursor_;
+                evict_cursor_ = (evict_cursor_ + 1u) & (MAX_SLOTS - 1u);
+                const auto &ent = entries_[i];
+                if (!(ent.flags & 2u))
+                    continue;
+                if (ent.wasm_slot != 0)
+                    release_scratch_[rel_count++] = ent.wasm_slot;
+                unlink_entry(i);
+            }
+            if (rel_count > 0) {
+#if defined(__EMSCRIPTEN__)
+                ekalynx_jit_js_release(release_scratch_.data(), rel_count);
+#endif
+                g_jit_stats.active_regions.fetch_sub(rel_count, std::memory_order_relaxed);
+                g_jit_stats.evictions.fetch_add(1, std::memory_order_relaxed);
+            }
         }
 
         std::uint32_t jit_runtime::find_region_idx(std::uint32_t pc_thumb, std::uint32_t asid, bool is_rom) const {
@@ -304,6 +379,18 @@ namespace eka2l1::arm {
             e.asid = asid;
             e.fn_slot = slot;
             e.epoch_rom = (epoch_ << 1) | static_cast<std::uint32_t>(is_rom);
+        }
+
+        void jit_runtime::mark_rejected(std::uint32_t pc_thumb, std::uint32_t page_num) {
+            const std::uint32_t bbit = page_num & 65535u;
+            page_bloom_[bbit >> 6] |= (1ull << (bbit & 63u));
+            any_cached_ = true;
+            auto &r = reject_cache_[reject_hash(pc_thumb)];
+            r.pc_thumb = pc_thumb;
+            r.epoch = reject_epoch_;
+            auto &he = hot_table_[hot_hash(pc_thumb)];
+            if (he.pc_thumb == pc_thumb)
+                he.count = 0;
         }
 
         std::uint32_t jit_runtime::lookup_or_compile(std::uint32_t pc, bool thumb, std::uint32_t asid,
@@ -334,18 +421,13 @@ namespace eka2l1::arm {
                 : build_arm_region(region_, page_base, entry_idx, host_page, tier0_arm, allow_single);
             if (!built) {
                 g_jit_stats.compile_reject.fetch_add(1, std::memory_order_relaxed);
-                // Cache rejection in L1 so SVC / bulk loop entries don't re-enter compiler,
-                // and mark page_bloom_ so invalidate_page/imb_range clears stale rejections too.
-                const std::uint32_t bbit = (page_base >> 12) & 65535u;
-                page_bloom_[bbit >> 6] |= (1ull << (bbit & 63u));
-                any_cached_ = true;
-                install_l1(pc_thumb, asid, is_rom, REJECTED_SLOT);
+                mark_rejected(pc_thumb, page_base >> 12);
                 return 0;
             }
 
-            // 3. Ensure capacity (epoch eviction if full).
+            // 3. Ensure capacity (selective L1-aware batch eviction if full).
             if (free_top_ == 0) {
-                evict_epoch();
+                evict_cold_batch();
             }
 
 #if defined(__EMSCRIPTEN__)
@@ -360,7 +442,7 @@ namespace eka2l1::arm {
             std::uint32_t slot = ekalynx_jit_js_compile(mod_buf_.data(), static_cast<std::uint32_t>(mod_buf_.size()));
             if (slot == 0 && active_count_ > 0) {
                 // JS pool may be full (e.g. shared across multiple test instances); evict and retry once.
-                evict_epoch();
+                evict_cold_batch();
                 slot = ekalynx_jit_js_compile(mod_buf_.data(), static_cast<std::uint32_t>(mod_buf_.size()));
             }
             const double t1 = emscripten_get_now();
@@ -370,10 +452,7 @@ namespace eka2l1::arm {
             }
             if (slot == 0) {
                 g_jit_stats.compile_fail.fetch_add(1, std::memory_order_relaxed);
-                const std::uint32_t bbit = (page_base >> 12) & 65535u;
-                page_bloom_[bbit >> 6] |= (1ull << (bbit & 63u));
-                any_cached_ = true;
-                install_l1(pc_thumb, asid, is_rom, REJECTED_SLOT);
+                mark_rejected(pc_thumb, page_base >> 12);
                 return 0;
             }
 
@@ -444,9 +523,9 @@ namespace eka2l1::arm {
                     hp = &entries_[*hp].next_in_hash;
                 }
 
-                // Clear L1 entry if it points to this pc_thumb.
+                // Clear L1 entry if it points to this entry's wasm_slot.
                 auto &l1e = l1_[l1_hash(ent.pc_thumb)];
-                if (l1e.pc_thumb == ent.pc_thumb) {
+                if (l1e.fn_slot == ent.wasm_slot) {
                     l1e.fn_slot = 0;
                     l1e.epoch_rom = 0;
                 }
@@ -459,12 +538,12 @@ namespace eka2l1::arm {
                 --active_count_;
             }
 
-            // Bump epoch so any cached L1 rejection on this page is invalidated in O(1),
-            // while remaining compiled regions on other pages stay in hash_heads_ and refill L1 on hit.
-            ++epoch_;
-            if (epoch_ >= 0x7fffffffu) {
-                epoch_ = 1;
-                l1_.fill({});
+            // Bump reject_epoch_ to clear any stale reject_cache_ entries on this page in O(1),
+            // without flushing L1 entries belonging to other code pages!
+            ++reject_epoch_;
+            if (reject_epoch_ >= 0x7fffffffu) {
+                reject_epoch_ = 1;
+                reject_cache_.fill({});
             }
 
             if (rel_count > 0) {
@@ -495,22 +574,12 @@ namespace eka2l1::arm {
             }
         }
 
-        std::uint32_t jit_runtime::call_slot(std::uint32_t slot, jit_state *js, std::uint32_t slice) {
-#if defined(__EMSCRIPTEN__)
-            auto fn = reinterpret_cast<jit_fn_t>(static_cast<std::uintptr_t>(slot));
-            return fn(js, slice);
-#else
-            (void)slot;
-            (void)js;
-            (void)slice;
-            return 0;
-#endif
-        }
-
-        void jit_runtime::record_dispatch(std::uint32_t executed) {
+        void jit_runtime::record_dispatch_batch(std::uint64_t dispatches, std::uint64_t executed) {
+            if (!dispatches)
+                return;
             // Single-writer on OS thread: relaxed load + add + store avoids atomic RMW on hot path.
             g_jit_stats.dispatches.store(
-                g_jit_stats.dispatches.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+                g_jit_stats.dispatches.load(std::memory_order_relaxed) + dispatches, std::memory_order_relaxed);
             g_jit_stats.jit_instructions.store(
                 g_jit_stats.jit_instructions.load(std::memory_order_relaxed) + executed, std::memory_order_relaxed);
         }

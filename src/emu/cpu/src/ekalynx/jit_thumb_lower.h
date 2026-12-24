@@ -15,15 +15,14 @@ namespace eka2l1::arm::ekalynx {
         const auto half = static_cast<std::uint16_t>(ji.bits);
         const auto op = thumb::decode(half);
         const std::uint32_t pc = c.reg.base_pc + 2u * ji.idx;
-        const bool is_last = (k + 1 == bb.insn_count);
         const std::uint8_t live = ji.live_after;
 
         using enum thumb::code;
-        if (op.kind == branch || op.kind == branch_cond) {
-            if (is_last && (bb.term == bb_term_kind::jump_bb || bb.term == bb_term_kind::cond_bb
-                    || bb.term == bb_term_kind::direct_exit)) {
-                return;
-            }
+        if ((op.kind == branch || op.kind == branch_cond || op.kind == call_lo)
+            && (ji.info & INSN_INFO_TERM_BRANCH)) {
+            return;
+        }
+        if (op.kind == branch_cond) {
             // Mid-BB conditional branch to out-of-region target (inline early exit!).
             const auto target_idx = static_cast<std::int32_t>(ji.idx) + 2 + static_cast<std::int8_t>(op.rhs);
             const std::uint32_t target_pc = c.reg.base_pc + static_cast<std::uint32_t>(target_idx * 2);
@@ -591,6 +590,24 @@ namespace eka2l1::arm::ekalynx {
                     e.i32_const_u(pc + 4u);
                     c.set_reg(rd);
                 }
+            } else if ((half & 0xff00u) == 0x4400u) {
+                const unsigned rd = (half & 7u) | ((half >> 4) & 8u);
+                const unsigned rs = (half >> 3) & 15u;
+                if (rd == 15) {
+                    e.i32_const_u(pc + 4u);
+                    e.local_get(c.reg_local[rs]);
+                    e.i32_add();
+                    e.i32_const(-2);
+                    e.i32_and();
+                    e.local_set(L_EXIT_PC);
+                    c.emit_sub_rem(k + 1);
+                    e.br_exit();
+                } else {
+                    e.local_get(c.reg_local[rd]);
+                    e.i32_const_u(pc + 4u);
+                    e.i32_add();
+                    c.set_reg(rd);
+                }
             }
             break;
 
@@ -604,17 +621,33 @@ namespace eka2l1::arm::ekalynx {
     inline void lower_thumb_bb_terminator(jit_lower_ctx &c, std::uint32_t bi, std::int32_t self_loop_level) {
         auto &e = c.e;
         const auto &bb = c.reg.bbs[bi];
+        if (bb.insn_count == 0) {
+            c.emit_const_exit(bb.exit_fall_pc, 0);
+            return;
+        }
 
         switch (bb.term) {
         case bb_term_kind::dynamic_exit:
             break;
         case bb_term_kind::direct_exit:
+            if (bb.term_is_call) {
+                const auto &last_ji = c.reg.insns[bb.first_pos + bb.insn_count - 1];
+                const std::uint32_t last_pc = c.reg.base_pc + 2u * last_ji.idx;
+                e.i32_const_u((last_pc + 2u) | 1u);
+                c.set_reg(14);
+            }
             c.emit_const_exit(bb.exit_taken_pc, bb.insn_count);
             break;
         case bb_term_kind::fallthrough_exit:
             c.emit_const_exit(bb.exit_fall_pc, bb.insn_count);
             break;
         case bb_term_kind::jump_bb:
+            if (bb.term_is_call) {
+                const auto &last_ji = c.reg.insns[bb.first_pos + bb.insn_count - 1];
+                const std::uint32_t last_pc = c.reg.base_pc + 2u * last_ji.idx;
+                e.i32_const_u((last_pc + 2u) | 1u);
+                c.set_reg(14);
+            }
             c.emit_sub_rem(bb.insn_count);
             c.emit_bb_jump(bi, bb.succ_taken, self_loop_level, 2u);
             break;
