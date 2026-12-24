@@ -21,6 +21,7 @@
 #include <common/path_types.h>
 #include <common/platform.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <list>
@@ -50,6 +51,9 @@ namespace eka2l1 {
         std::string rel_lower;                // Lowercase relative path with '/' separator (UTF-8)
         bool is_dir = false;
         bool in_archive = true;               // false for merged physical/ROM entries in directory listings
+        bool uid_cached = false;              // true when ZIP CD extra field 0x5953 ('SY') recorded CheckedUid status
+        bool has_valid_uid = false;           // valid Symbian CheckedUid triple when uid_cached == true
+        std::array<std::uint32_t, 3> cached_uids{};
     };
 
     class rpkg_archive {

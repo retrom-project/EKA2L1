@@ -509,8 +509,11 @@ namespace eka2l1 {
                 return false;
             }
 
-            // Parse ZIP64 extra field (tag 0x0001) if any field is 0xFFFFFFFF.
-            if (comp_size == 0xFFFFFFFFULL || uncomp_size == 0xFFFFFFFFULL || local_hdr_off == 0xFFFFFFFFULL) {
+            // Parse ZIP64 (0x0001) and Symbian CheckedUid cache (0x5953 'SY') extra fields.
+            bool uid_cached = false;
+            bool has_valid_uid = false;
+            std::array<std::uint32_t, 3> cached_uids{};
+            if (extra_len >= 4) {
                 const std::uint8_t *ex = ch + 46 + name_len;
                 std::size_t epos = 0;
                 while (epos + 4 <= extra_len) {
@@ -534,7 +537,17 @@ namespace eka2l1 {
                             local_hdr_off = read_u64_le(ex + epos + off);
                             off += 8;
                         }
-                        break;
+                    } else if (tag == 0x5953) {
+                        if (dsz == 12) {
+                            uid_cached = true;
+                            has_valid_uid = true;
+                            cached_uids[0] = read_u32_le(ex + epos);
+                            cached_uids[1] = read_u32_le(ex + epos + 4);
+                            cached_uids[2] = read_u32_le(ex + epos + 8);
+                        } else if (dsz == 0) {
+                            uid_cached = true;
+                            has_valid_uid = false;
+                        }
                     }
                     epos += dsz;
                 }
@@ -577,6 +590,9 @@ namespace eka2l1 {
             tmpl.time = dos_datetime_to_0ad(dos_date, dos_time);
             tmpl.crc32 = entry_crc;
             tmpl.compression_method = method;
+            tmpl.uid_cached = uid_cached;
+            tmpl.has_valid_uid = has_valid_uid;
+            tmpl.cached_uids = cached_uids;
             register_entry(rel_orig, is_dir_entry, tmpl, dir_child_idx);
         }
 

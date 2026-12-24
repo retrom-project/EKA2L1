@@ -1326,21 +1326,32 @@ namespace eka2l1 {
                 }
                 if ((info->type == io_component_type::file) && (attribute & io_attrib_allow_uid)
                     && (utype_.uid1 || utype_.uid2 || utype_.uid3)) {
-                    std::array<std::uint32_t, 4> checked_uid{};
-                    bool read_ok = false;
                     const bool touched = is_raw_touched_ && is_raw_touched_(rec.rel_lower);
-                    if (rec.in_archive && !touched && archive_ && rec.data_size >= sizeof(checked_uid)) {
-                        read_ok = archive_->read_entry_prefix(rec, checked_uid.data(), sizeof(checked_uid));
-                    } else if (auto f = inst_->open_file(path_to_retinfo, READ_MODE | BIN_MODE)) {
-                        read_ok = f->read_file(checked_uid.data(), 1, sizeof(checked_uid)) == sizeof(checked_uid);
-                    }
-                    if (!read_ok || crypt::calculate_checked_uid_checksum(checked_uid.data()) != checked_uid[3]) {
-                        continue;
-                    }
-                    if ((utype_.uid1 && utype_.uid1 != checked_uid[0])
-                        || (utype_.uid2 && utype_.uid2 != checked_uid[1])
-                        || (utype_.uid3 && utype_.uid3 != checked_uid[2])) {
-                        continue;
+                    if (rec.in_archive && !touched && rec.uid_cached) {
+                        if (!rec.has_valid_uid) {
+                            continue;
+                        }
+                        if ((utype_.uid1 && utype_.uid1 != rec.cached_uids[0])
+                            || (utype_.uid2 && utype_.uid2 != rec.cached_uids[1])
+                            || (utype_.uid3 && utype_.uid3 != rec.cached_uids[2])) {
+                            continue;
+                        }
+                    } else {
+                        std::array<std::uint32_t, 4> checked_uid{};
+                        bool read_ok = false;
+                        if (rec.in_archive && !touched && archive_ && rec.data_size >= sizeof(checked_uid)) {
+                            read_ok = archive_->read_entry_prefix(rec, checked_uid.data(), sizeof(checked_uid));
+                        } else if (auto f = inst_->open_file(path_to_retinfo, READ_MODE | BIN_MODE)) {
+                            read_ok = f->read_file(checked_uid.data(), 1, sizeof(checked_uid)) == sizeof(checked_uid);
+                        }
+                        if (!read_ok || crypt::calculate_checked_uid_checksum(checked_uid.data()) != checked_uid[3]) {
+                            continue;
+                        }
+                        if ((utype_.uid1 && utype_.uid1 != checked_uid[0])
+                            || (utype_.uid2 && utype_.uid2 != checked_uid[1])
+                            || (utype_.uid3 && utype_.uid3 != checked_uid[2])) {
+                            continue;
+                        }
                     }
                 }
                 if (!info->name.empty() && info->name.back() == '\0') {

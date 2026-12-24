@@ -227,6 +227,14 @@ class RepackFirmwareTest(unittest.TestCase):
         assert unwrapped is not None
         self.assertEqual(struct.unpack_from("<I", unwrapped, 28)[0], 0)
         self.assertEqual(unwrapped[160:], code + rest)
+        self.assertEqual(
+            rf.symbian_checked_uid_extra(unwrapped),
+            struct.pack("<HHIII", 0x5953, 12, 0x10000079, 0x1000008D, 0x20001234),
+        )
+        self.assertEqual(
+            rf.symbian_checked_uid_extra(b"plain text without uid"),
+            struct.pack("<HH", 0x5953, 0),
+        )
 
 
 if __name__ == "__main__":

@@ -191,6 +191,7 @@ namespace {
         std::vector<std::uint8_t> data;
         bool deflate = true;
         bool corrupt_crc = false;
+        std::vector<std::uint8_t> cd_extra;
     };
 
     void append_u16(std::vector<std::uint8_t> &out, const std::uint16_t v) {
@@ -274,13 +275,14 @@ namespace {
             append_u32(cd, static_cast<std::uint32_t>(payload.size()));
             append_u32(cd, static_cast<std::uint32_t>(e.data.size()));
             append_u16(cd, static_cast<std::uint16_t>(e.name.size()));
-            append_u16(cd, 0);
+            append_u16(cd, static_cast<std::uint16_t>(e.cd_extra.size()));
             append_u16(cd, 0);
             append_u16(cd, 0);
             append_u16(cd, 0);
             append_u32(cd, 0);
             append_u32(cd, local_off);
             cd.insert(cd.end(), e.name.begin(), e.name.end());
+            cd.insert(cd.end(), e.cd_extra.begin(), e.cd_extra.end());
         }
 
         const std::uint32_t cd_off = static_cast<std::uint32_t>(out.size());
@@ -418,14 +420,25 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
     auto rom_parsed = eka2l1::loader::load_rom(&rom_stream);
     REQUIRE(rom_parsed.has_value());
 
+    std::vector<std::uint8_t> cached_uid_extra;
+    append_u16(cached_uid_extra, 0x5953);
+    append_u16(cached_uid_extra, 12);
+    append_u32(cached_uid_extra, 0x10000079);
+    append_u32(cached_uid_extra, 0x1000008D);
+    append_u32(cached_uid_extra, 0x20003333);
+    std::vector<std::uint8_t> no_uid_extra;
+    append_u16(no_uid_extra, 0x5953);
+    append_u16(no_uid_extra, 0);
+
     const auto zip_bytes = build_test_zip({
-        { "resource/versions/sw.txt", { 'R', 'M', '-', '4', '0', '9' }, true, false },
-        { "sys/bin/rofs_typed.dll", rofs_deflate_uid, true, false },
-        { "sys/bin/rofs_wrong_uid.dll", rofs_other_uid, true, false },
-        { "sys/bin/rofs_store.bin", { 'S', 'T', 'O', 'R', 'E' }, false, false },
-        { "resource/data/empty.bin", {}, true, false },
-        { "resource/data/seektest.bin", seek_pattern, true, false },
-        { "resource/data/badcrc.bin", { 9, 8, 7, 6, 5, 4 }, true, true },
+        { "resource/versions/sw.txt", { 'R', 'M', '-', '4', '0', '9' }, true, false, {} },
+        { "sys/bin/rofs_typed.dll", rofs_deflate_uid, true, false, {} },
+        { "sys/bin/rofs_cached_uid.dll", { 0, 1, 2, 3 }, true, true, cached_uid_extra }, // corrupt CRC proves CD cache avoids payload read
+        { "sys/bin/rofs_wrong_uid.dll", rofs_other_uid, true, false, no_uid_extra },
+        { "sys/bin/rofs_store.bin", { 'S', 'T', 'O', 'R', 'E' }, false, false, {} },
+        { "resource/data/empty.bin", {}, true, false, {} },
+        { "resource/data/seektest.bin", seek_pattern, true, false, {} },
+        { "resource/data/badcrc.bin", { 9, 8, 7, 6, 5, 4 }, true, true, {} },
     });
 
     const std::string zip_path = eka2l1::add_path(rofs_dir, "symbian_rofs.zip");
@@ -519,7 +532,7 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
         while (auto e = dir->get_next_entry()) {
             names.insert(e->name.utf8());
         }
-        REQUIRE(names == std::set<std::string>{ "rofs_store.bin", "rofs_typed.dll", "rofs_wrong_uid.dll", "rom_only.dll" });
+        REQUIRE(names == std::set<std::string>{ "rofs_cached_uid.dll", "rofs_store.bin", "rofs_typed.dll", "rofs_wrong_uid.dll", "rom_only.dll" });
     }
     {
         auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\"},
@@ -530,6 +543,17 @@ TEST_CASE("rom_filesystem_pkzip_rofs_and_rom_fallback", "vfs") {
             matched.push_back(e->name.utf8());
         }
         REQUIRE(matched == std::vector<std::string>{ "rofs_typed.dll" });
+    }
+    {
+        // Central Directory 0x5953 extra field matches UID without inflating/reading entry payload
+        auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\"},
+            { 0x10000079, 0x1000008D, 0x20003333 }, io_attrib_include_file | io_attrib_allow_uid);
+        REQUIRE(dir != nullptr);
+        std::vector<std::string> matched;
+        while (auto e = dir->get_next_entry()) {
+            matched.push_back(e->name.utf8());
+        }
+        REQUIRE(matched == std::vector<std::string>{ "rofs_cached_uid.dll" });
     }
     {
         auto root_dir = io.open_dir(eka2l1::guest_path{u"Z:\\"}, {}, io_attrib_include_file | io_attrib_include_dir);

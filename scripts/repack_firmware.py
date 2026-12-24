@@ -443,6 +443,38 @@ def is_safe_prune_t2(rel_lower: str) -> bool:
     return False
 
 
+_CORE_SYMBIAN_BIN_PREFIXES = (
+    "akn", "avkon", "eik", "cone", "uiklaf", "bafl", "efsrv", "euser", "estor",
+    "fbs", "fnt", "gdi", "bitgdi", "ws32", "scdv", "apgrfx", "apparc", "apmime",
+    "centralrepository", "cenrep", "cdlengine", "skin", "featmgr", "commonengine",
+    "commonui", "sysutil", "charconv", "mmf", "mediaclient", "devsound", "audio",
+    "dsp", "mp3", "aac", "ogg", "midi", "libgles", "libegl", "egl", "gles",
+    "openvg", "libopenvg", "opengl", "touchfeedback", "peninput", "fep", "pti",
+    "hwrm", "remcon", "commdb", "commsdat", "esock", "insock", "etel", "c32",
+    "ecom", "ezlib", "libc", "libm", "libpthread", "libdl", "libz", "libstdcpp",
+    "stdcpp", "libcrypt", "libssl", "drm", "caf", "imageconversion", "icl",
+    "svg", "nvg", "m3g", "hal", "platformenv", "directorylocalizer",
+    "numbergrouping", "findutil", "sendui", "servicehandler", "aiw", "sensrv",
+    "lbs", "epos", "starter", "alf", "hitchcock", "huirenderer", "touch",
+    "aknlayout", "layout", "oommonitor", "s60",
+)
+
+_CORE_RESOURCE_PREFIXES = (
+    "resource/bootdata/",
+    "resource/plugins/",
+    "resource/charconv/",
+    "resource/errors/",
+    "resource/fep/",
+    "resource/starter",
+    "resource/avkon",
+    "resource/eik",
+    "resource/akn",
+    "resource/uiklaf",
+    "resource/common",
+    "resource/errorres",
+)
+
+
 def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     """Order entries so boot-hot files pack tightly at offset 0 of the ROFS ZIP."""
     p = entry.rel_lower
@@ -451,7 +483,7 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     if is_install_metadata_entry(p):
         return (0, 0, p)
 
-    # Tier 1: core Symbian server boot registries & databases.
+    # Tier 1: core Symbian server boot registries, starter scripts, plugins, and framework resources/DLLs.
     if p.startswith((
         "private/10202be9/",
         "private/10205054/",
@@ -459,31 +491,28 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
         "private/10009d8f/",
         "private/10003b20/",
         "private/10207114/",
-        "resource/bootdata/",
+        "sys/hash/",
         "system/data/",
-    )):
+    )) or p.startswith(_CORE_RESOURCE_PREFIXES):
         return (1, 0, p)
+
+    if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
+        base = p.rsplit("/", 1)[-1]
+        if base.startswith(_CORE_SYMBIAN_BIN_PREFIXES):
+            return (1, 1, p)
+        return (4, 0, p)
 
     # Tier 2: active fonts (smaller Latin TTFs first, larger CJK font immediately after).
     if p.startswith("resource/fonts/"):
         return (2, len(entry.data), p)
 
-    # Tier 3: core UI / Avkon / Eikon / Skins / CharConv / default language resources.
-    if p.startswith((
-        "resource/skins/",
-        "resource/charconv/",
-        "resource/plugins/",
-        "resource/errors/",
-    )) or (
+    # Tier 3: remaining UI / skins / default language resources.
+    if p.startswith("resource/skins/") or (
         p.startswith("resource/")
-        and p.endswith((".rsc", ".r01", ".r31", ".r158", ".r159", ".mbm", ".mif"))
+        and p.endswith((".rsc", ".r01", ".r31", ".r96", ".r158", ".r159", ".mbm", ".mif"))
         and not p.startswith(("resource/help/", "resource/java/", "resource/messaging/", "resource/xhtml/"))
     ):
         return (3, 0, p)
-
-    # Tier 4: ROFS executables and DLLs (imported dynamically or statically on S60v5).
-    if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
-        return (4, 0, p)
 
     # Tier 6: cold OEM media, help, Java midlets, browser/messaging assets pushed to the tail.
     if p.startswith((
@@ -498,6 +527,19 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
 
     # Tier 5: remaining private/ and resource/ files.
     return (5, 0, p)
+
+
+def symbian_checked_uid_extra(data: bytes) -> bytes:
+    """Build standard PKZIP extra field 0x5953 ('SY') caching Symbian CheckedUid.
+
+    Allows EKA2L1 rpkg_directory::get_next_entry() to perform UID-filtered directory
+    scans directly from the ZIP Central Directory without fetching entry payload blocks.
+    """
+    if len(data) >= 16:
+        u1, u2, u3, declared_crc = struct.unpack_from("<IIII", data, 0)
+        if _checked_uid_crc(u1, u2, u3) == declared_crc:
+            return struct.pack("<HHIII", 0x5953, 12, u1, u2, u3)
+    return struct.pack("<HH", 0x5953, 0)
 
 
 def _deflate_size(data: bytes, level: int) -> int:
@@ -576,6 +618,7 @@ def repack_firmware(
             tier = boot_locality_sort_key(ent)[0]
             info = zipfile.ZipInfo(filename=ent.rel_orig, date_time=ZIP_FIXED_DATE_TIME)
             info.external_attr = 0o100644 << 16
+            info.extra = symbian_checked_uid_extra(ent.data)
             if len(ent.data) == 0 or _deflate_size(ent.data, level) >= len(ent.data):
                 info.compress_type = zipfile.ZIP_STORED
                 stored_count += 1
