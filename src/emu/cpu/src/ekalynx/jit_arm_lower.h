@@ -410,13 +410,17 @@ namespace eka2l1::arm::ekalynx {
                 if (store) {
                     e.local_get(L_T4); c.get_reg(rd, pc + 8u); e.i32_store(0, 0);
                     e.local_get(L_T4); c.get_reg(rd + 1, pc + 8u); e.i32_store(4, 0);
+                    if (wb && rn < 15) {
+                        e.local_get(L_T2);
+                        c.set_reg(rn);
+                    }
                 } else {
+                    if (wb && rn < 15) {
+                        e.local_get(L_T2);
+                        c.set_reg(rn);
+                    }
                     e.local_get(L_T4); e.i32_load(0, 0); c.set_reg(rd);
                     e.local_get(L_T4); e.i32_load(4, 0); c.set_reg(rd + 1);
-                }
-                if (wb && rn < 15) {
-                    e.local_get(L_T2);
-                    c.set_reg(rn);
                 }
             }
             e.else_();

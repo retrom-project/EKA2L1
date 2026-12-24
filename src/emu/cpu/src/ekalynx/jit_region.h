@@ -114,22 +114,15 @@ namespace eka2l1::arm::ekalynx {
 
     inline bool arm_is_lowerable(instruction ins) {
         const auto bits = ins.bits;
+        const unsigned rn = (bits >> 16) & 15u;
+        const unsigned rd = (bits >> 12) & 15u;
+        const unsigned rs = (bits >> 8) & 15u;
+        const unsigned rm = bits & 15u;
         switch (ins.op) {
         case opcode::data:
-        case opcode::half:
-        case opcode::double_transfer:
-        case opcode::multiple:
         case opcode::branch:
         case opcode::exchange:
-        case opcode::multiply:
-        case opcode::long_multiply:
-        case opcode::count_leading_zeros:
-        case opcode::extend:
-        case opcode::reverse_bytes:
-        case opcode::pack_halves:
-        case opcode::select_bytes:
         case opcode::hint:
-        case opcode::read_status:
         case opcode::thread_id:
         case opcode::vfp_move:
         case opcode::vfp_move_double:
@@ -142,6 +135,30 @@ namespace eka2l1::arm::ekalynx {
         case opcode::transfer:
             // Exclude !pre && wb_bit (LDRT/STRT) just like Tier-0 specialize_arm.
             return (bits & (1u << 24)) || !(bits & (1u << 21));
+        case opcode::half:
+            // Exclude unpredictable rd == 15 (Tier-0 executes exchange(result)).
+            return rd != 15;
+        case opcode::double_transfer: {
+            // Exclude unpredictable base/destination aliasing with writeback (matches Tier-0).
+            const bool wb = !(bits & (1u << 24)) || ((bits & (1u << 21)) != 0);
+            return !wb || (rn != rd && rn != rd + 1u);
+        }
+        case opcode::multiple:
+            // Exclude unpredictable rn == 15 (Tier-0 reads pc, not pc + 8).
+            return rn != 15;
+        case opcode::multiply:
+            return rn != 15 && rm != 15 && rs != 15 && (!(bits & (1u << 21)) || rd != 15);
+        case opcode::long_multiply:
+            return rd != 15 && rn != 15 && rm != 15 && rs != 15;
+        case opcode::count_leading_zeros:
+        case opcode::reverse_bytes:
+        case opcode::extend:
+            return rd != 15 && rm != 15;
+        case opcode::pack_halves:
+        case opcode::select_bytes:
+            return rd != 15 && rn != 15 && rm != 15;
+        case opcode::read_status:
+            return rd != 15;
         case opcode::write_flags:
             // Exclude endian-bit modifications (CPSR.E).
             return !(bits & (1u << 17));

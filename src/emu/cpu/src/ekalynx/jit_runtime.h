@@ -70,7 +70,7 @@ namespace eka2l1::arm::ekalynx {
     };
 
     // Tier-1 JIT runtime owned by each interpreter instance.
-    // Total linear-memory footprint is ~200 KB (fixed tables, zero per-compile heap churn).
+    // Total linear-memory footprint is ~480 KB (fixed tables, zero per-compile heap churn).
     class jit_runtime {
     public:
         static constexpr std::uint32_t MAX_SLOTS = 4096;
@@ -103,6 +103,7 @@ namespace eka2l1::arm::ekalynx {
 
         struct reject_entry {
             std::uint32_t pc_thumb {};
+            std::uint32_t asid {};
             std::uint32_t epoch {};
         };
 
@@ -138,8 +139,8 @@ namespace eka2l1::arm::ekalynx {
             return (pc_thumb * 2246822519u) >> (32u - HOT_BITS);
         }
 
-        [[gnu::always_inline]] static constexpr std::uint32_t reject_hash(std::uint32_t pc_thumb) {
-            return (pc_thumb * 3266489917u) >> (32u - REJECT_BITS);
+        [[gnu::always_inline]] static constexpr std::uint32_t reject_hash(std::uint32_t pc_thumb, std::uint32_t asid) {
+            return ((pc_thumb ^ (asid * 0x85ebca6bu)) * 3266489917u) >> (32u - REJECT_BITS);
         }
 
         // Fast direct-mapped L1 lookup: returns wasmTable slot (> 0) on hit, or 0 on miss.
@@ -151,11 +152,11 @@ namespace eka2l1::arm::ekalynx {
             return 0;
         }
 
-        // Fast check whether pc was recently rejected (e.g. SVC, bulk loop, tiny non-loop thunk).
-        [[gnu::always_inline]] inline bool is_rejected(std::uint32_t pc, bool thumb) const {
+        // Fast check whether pc in this ASID was recently rejected (e.g. SVC, bulk loop, tiny non-loop thunk).
+        [[gnu::always_inline]] inline bool is_rejected(std::uint32_t pc, bool thumb, std::uint32_t asid) const {
             const std::uint32_t key = pc | static_cast<std::uint32_t>(thumb);
-            const auto &r = reject_cache_[reject_hash(key)];
-            return r.pc_thumb == key && r.epoch == reject_epoch_;
+            const auto &r = reject_cache_[reject_hash(key, asid)];
+            return r.pc_thumb == key && r.asid == asid && r.epoch == reject_epoch_;
         }
 
         // Fast tagged weighted hotness bump; returns true only when THIS exact pc reaches hot_threshold_.
@@ -214,7 +215,7 @@ namespace eka2l1::arm::ekalynx {
     private:
         std::uint32_t find_region_idx(std::uint32_t pc_thumb, std::uint32_t asid, bool is_rom) const;
         void install_l1(std::uint32_t pc_thumb, std::uint32_t asid, bool is_rom, std::uint32_t slot);
-        void mark_rejected(std::uint32_t pc_thumb, std::uint32_t page_num);
+        void mark_rejected(std::uint32_t pc_thumb, std::uint32_t asid, std::uint32_t page_num);
         void unlink_entry(std::uint32_t eidx);
         void invalidate_page_slow(std::uint32_t page_num);
         void evict_cold_batch();

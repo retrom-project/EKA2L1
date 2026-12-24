@@ -251,6 +251,7 @@ namespace eka2l1::arm {
             static constexpr std::size_t MAX_CODE_PAGES = 8192;
             std::unordered_map<std::uint64_t, code_page> pages_;
             std::array<code_page*, RECENT_COUNT> recent_ {};
+            std::array<std::uint64_t, 1024> code_page_bloom_ {};
             jit_state js_ {};
             thread_context& state_ { js_.state };
             fast_tlb_entry (&ftlb_)[FTLB_COUNT] { js_.ftlb };
@@ -378,10 +379,13 @@ namespace eka2l1::arm {
                     if (pages_.size() == MAX_CODE_PAGES) {
                         recent_.fill(nullptr);
                         pages_.clear();
+                        code_page_bloom_.fill(0);
                         ++page_gen_;
                     }
                     found = pages_.try_emplace(key).first;
                     found->second.key = key;
+                    const std::uint32_t bbit = static_cast<std::uint32_t>((key >> 1) & 65535u);
+                    code_page_bloom_[bbit >> 6] |= (1ull << (bbit & 63u));
                 }
                 recent_slot = &found->second;
                 return *recent_slot;
@@ -452,7 +456,7 @@ namespace eka2l1::arm {
                     if (!skip_jit_once && jit_.enabled() && (budget - retired_) >= 32u && !(state_.cpsr & 0x200u)) {
                         std::uint64_t batch_dispatches = 0;
                         std::uint64_t batch_executed = 0;
-                        while (!stopped_.load(std::memory_order_relaxed)) {
+                        while (!stopped_.load(std::memory_order_relaxed) && retired_ < budget) {
                             const std::uint32_t rem = budget - retired_;
                             if (rem < 32u || (state_.cpsr & 0x200u))
                                 break;
@@ -477,7 +481,7 @@ namespace eka2l1::arm {
                                         }
                                     }
                                 }
-                                if (jit_.is_rejected(j_pc, j_thumb))
+                                if (jit_.is_rejected(j_pc, j_thumb, asid_))
                                     break;
                                 if (!jit_.bump_hot(j_pc, j_thumb, 1u))
                                     break;
@@ -508,9 +512,13 @@ namespace eka2l1::arm {
                             }
                             const std::uint32_t slice = std::min(rem, 16384u);
                             const std::uint32_t done = jit_.dispatch_fast(slot, &js_, slice);
-                            retired_ += done;
                             ++batch_dispatches;
                             batch_executed += done;
+                            if (done >= rem) [[unlikely]] {
+                                retired_ = (retired_ > 0xffffffffu - done) ? 0xffffffffu : (retired_ + done);
+                                break;
+                            }
+                            retired_ += done;
                             if (js_.exit_flag || done == 0) [[unlikely]] {
                                 skip_jit_once = true;
                                 break;
@@ -590,6 +598,7 @@ namespace eka2l1::arm {
             void clear_instruction_cache() override {
                 recent_.fill(nullptr);
                 pages_.clear();
+                code_page_bloom_.fill(0);
                 ++page_gen_;
                 jit_.reset_all();
             }
@@ -602,6 +611,7 @@ namespace eka2l1::arm {
                 if (end64 >= 0x100000000ull || eff_size > 65536u) {
                     recent_.fill(nullptr);
                     pages_.clear();
+                    code_page_bloom_.fill(0);
                     ++page_gen_;
                     return;
                 }
@@ -648,9 +658,28 @@ namespace eka2l1::arm {
                     ee.execute_addr = r12l1::TLB_INVALID_ADDR;
                     ee.host_base = nullptr;
                 }
-                // Unconditionally invalidate JIT regions on this page across all ASIDs,
-                // even if flush_tlb() already cleared etlb_ or ASID changed.
-                jit_.invalidate_page(addr >> 12);
+                // Unconditionally invalidate JIT regions and cached Tier-0 code pages on this page
+                // across all ASIDs, even if flush_tlb() already cleared etlb_ or ASID changed.
+                const std::uint32_t page_num = addr >> 12;
+                jit_.invalidate_page(page_num);
+                if (!pages_.empty()) {
+                    const std::uint32_t bbit = page_num & 65535u;
+                    if ((code_page_bloom_[bbit >> 6] >> (bbit & 63u)) & 1ull) {
+                        bool erased = false;
+                        for (auto it = pages_.begin(); it != pages_.end(); ) {
+                            if (static_cast<std::uint32_t>((it->first >> 1) & 0xfffffu) == page_num) {
+                                it = pages_.erase(it);
+                                erased = true;
+                            } else {
+                                ++it;
+                            }
+                        }
+                        if (erased) {
+                            recent_.fill(nullptr);
+                            ++page_gen_;
+                        }
+                    }
+                }
             }
             bool should_clear_old_memory_map() const override { return false; }
             std::uint32_t get_num_instruction_executed() override { return retired_; }
@@ -929,7 +958,7 @@ namespace eka2l1::arm {
                     return false;
                 if (jit_.lookup_l1(target_pc, false, asid_) != 0)
                     return true;
-                return backward && !jit_.is_rejected(target_pc, false) && jit_.bump_hot(target_pc, false, 16u);
+                return backward && !jit_.is_rejected(target_pc, false, asid_) && jit_.bump_hot(target_pc, false, 16u);
             };
             while (remaining) {
                 const auto* decoded = cur;
@@ -1795,7 +1824,7 @@ namespace eka2l1::arm {
             do_jump_arm: {
                 if (jit_.enabled() && remaining >= 32u) {
                     if (jit_.lookup_l1(jump_target, false, asid_) != 0
-                        || (!jit_.is_rejected(jump_target, false) && jit_.bump_hot(jump_target, false, 1u))) {
+                        || (!jit_.is_rejected(jump_target, false, asid_) && jit_.bump_hot(jump_target, false, 1u))) {
                         retired_ = budget - remaining + 1;
                         state_.cpsr = flags;
                         state_.set_pc(jump_target);
@@ -1892,7 +1921,7 @@ namespace eka2l1::arm {
                     return false;
                 if (jit_.lookup_l1(target_pc, true, asid_) != 0)
                     return true;
-                return backward && !jit_.is_rejected(target_pc, true) && jit_.bump_hot(target_pc, true, 16u);
+                return backward && !jit_.is_rejected(target_pc, true, asid_) && jit_.bump_hot(target_pc, true, 16u);
             };
             while (index < 2048 && remaining) {
                 const auto op = ops[index];
@@ -2562,7 +2591,7 @@ namespace eka2l1::arm {
             do_jump_thumb: {
                 if (jit_.enabled() && remaining >= 32u) {
                     if (jit_.lookup_l1(jump_target, true, asid_) != 0
-                        || (!jit_.is_rejected(jump_target, true) && jit_.bump_hot(jump_target, true, 1u))) {
+                        || (!jit_.is_rejected(jump_target, true, asid_) && jit_.bump_hot(jump_target, true, 1u))) {
                         base = jump_target & ~4095u;
                         index = (jump_target - base) >> 1;
                         goto done;

@@ -69,7 +69,7 @@ namespace eka2l1::arm {
                         const candidates = [];
                         if (typeof wasmMemory.buffer.maxByteLength === 'number'
                             && wasmMemory.buffer.maxByteLength > 0) {
-                            candidates.push(wasmMemory.buffer.maxByteLength >>> 16);
+                            candidates.push(Math.floor(wasmMemory.buffer.maxByteLength / 65536));
                         }
                         candidates.push(32768, 65536, 16384, 8192, 4096, 2048);
                         for (let i = 0; i < candidates.length; ++i) {
@@ -381,12 +381,13 @@ namespace eka2l1::arm {
             e.epoch_rom = (epoch_ << 1) | static_cast<std::uint32_t>(is_rom);
         }
 
-        void jit_runtime::mark_rejected(std::uint32_t pc_thumb, std::uint32_t page_num) {
+        void jit_runtime::mark_rejected(std::uint32_t pc_thumb, std::uint32_t asid, std::uint32_t page_num) {
             const std::uint32_t bbit = page_num & 65535u;
             page_bloom_[bbit >> 6] |= (1ull << (bbit & 63u));
             any_cached_ = true;
-            auto &r = reject_cache_[reject_hash(pc_thumb)];
+            auto &r = reject_cache_[reject_hash(pc_thumb, asid)];
             r.pc_thumb = pc_thumb;
+            r.asid = asid;
             r.epoch = reject_epoch_;
             auto &he = hot_table_[hot_hash(pc_thumb)];
             if (he.pc_thumb == pc_thumb)
@@ -421,7 +422,7 @@ namespace eka2l1::arm {
                 : build_arm_region(region_, page_base, entry_idx, host_page, tier0_arm, allow_single);
             if (!built) {
                 g_jit_stats.compile_reject.fetch_add(1, std::memory_order_relaxed);
-                mark_rejected(pc_thumb, page_base >> 12);
+                mark_rejected(pc_thumb, asid, page_base >> 12);
                 return 0;
             }
 
@@ -440,8 +441,8 @@ namespace eka2l1::arm {
             finish_wasm_module(mod_buf_, sec_buf_, fn_buf_, emit_, num_i32, num_i64, mem_shared_, mem_max_pages_);
 
             std::uint32_t slot = ekalynx_jit_js_compile(mod_buf_.data(), static_cast<std::uint32_t>(mod_buf_.size()));
-            if (slot == 0 && active_count_ > 0) {
-                // JS pool may be full (e.g. shared across multiple test instances); evict and retry once.
+            if (slot == 0 && active_count_ > 0 && ekalynx_jit_js_pool_free() == 0) {
+                // JS pool is full (e.g. shared across multiple instances); evict and retry once.
                 evict_cold_batch();
                 slot = ekalynx_jit_js_compile(mod_buf_.data(), static_cast<std::uint32_t>(mod_buf_.size()));
             }
@@ -452,7 +453,7 @@ namespace eka2l1::arm {
             }
             if (slot == 0) {
                 g_jit_stats.compile_fail.fetch_add(1, std::memory_order_relaxed);
-                mark_rejected(pc_thumb, page_base >> 12);
+                mark_rejected(pc_thumb, asid, page_base >> 12);
                 return 0;
             }
 
