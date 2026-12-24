@@ -1,6 +1,7 @@
 // Copyright (c) 2026 EKA2L1 Team. Licensed under GPLv2 or later.
 #include "jit_runtime.h"
 #include "jit_arm_lower.h"
+#include "jit_thumb_lower.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -323,17 +324,14 @@ namespace eka2l1::arm {
                 return slot;
             }
 
-            // Milestone C1: Thumb16 frontend will be enabled in Milestone C2.
-            if (thumb)
-                return 0;
-
             // 2. Discover CFG region on current 4KB code page.
             const std::uint32_t page_base = pc & ~4095u;
             const std::uint32_t entry_idx = (pc & 4095u) >> (thumb ? 1u : 2u);
             const bool allow_single = (hot_threshold_ <= 1u);
 
-            const bool built = build_arm_region(region_, page_base, entry_idx, host_page, tier0_arm, allow_single);
-            (void)tier0_thumb;
+            const bool built = thumb
+                ? build_thumb_region(region_, page_base, entry_idx, host_page, tier0_thumb, allow_single)
+                : build_arm_region(region_, page_base, entry_idx, host_page, tier0_arm, allow_single);
             if (!built) {
                 g_jit_stats.compile_reject.fetch_add(1, std::memory_order_relaxed);
                 // Cache rejection in L1 so SVC / bulk loop entries don't re-enter compiler,
@@ -353,7 +351,10 @@ namespace eka2l1::arm {
 #if defined(__EMSCRIPTEN__)
             const double t0 = emscripten_get_now();
             std::uint32_t num_i32 = 0, num_i64 = 0;
-            compile_arm_region_to_wasm(emit_, region_, host_page, is_read_only, num_i32, num_i64);
+            if (thumb)
+                compile_thumb_region_to_wasm(emit_, region_, host_page, is_read_only, num_i32, num_i64);
+            else
+                compile_arm_region_to_wasm(emit_, region_, host_page, is_read_only, num_i32, num_i64);
             finish_wasm_module(mod_buf_, sec_buf_, fn_buf_, emit_, num_i32, num_i64, mem_shared_, mem_max_pages_);
 
             std::uint32_t slot = ekalynx_jit_js_compile(mod_buf_.data(), static_cast<std::uint32_t>(mod_buf_.size()));
