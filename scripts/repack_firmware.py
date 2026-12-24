@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import zipfile
@@ -59,10 +60,12 @@ def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
 
     num_roots = struct.unpack_from("<I", rom_data, rdl_off)[0]
     entries: Dict[str, Tuple[str, bytes]] = {}
+    visited_dirs: set[int] = set()
 
     def walk_dir(dir_off: int, prefix: str) -> None:
-        if dir_off < 0 or dir_off + 4 > len(rom_data):
+        if dir_off < 0 or dir_off + 4 > len(rom_data) or dir_off in visited_dirs:
             return
+        visited_dirs.add(dir_off)
         dsize = struct.unpack_from("<I", rom_data, dir_off)[0]
         pos = dir_off + 4
         # Match EKA2L1 rom.cpp::read_rom_dir(): loop while (tell() - dir_off) < dsize.
@@ -432,6 +435,8 @@ def is_safe_prune_t2(rel_lower: str) -> bool:
         "data/videos/",
         "data/images/",
         "data/others/",
+        "system/data/sis/",
+        "system/data/midp2/preinstall/",
         "resource/help/",
         "resource/xhtml/",
         "resource/java/",
@@ -475,6 +480,16 @@ _CORE_RESOURCE_PREFIXES = (
 )
 
 
+_LOCALE_RSC_RE = re.compile(r"\.(?:rsc|r\d{2,3})$")
+
+_COLD_SYSTEM_DATA_PREFIXES = (
+    "system/data/sis/",
+    "system/data/midp2/",
+    "system/data/rsm/",
+    "system/data/templates/",
+)
+
+
 def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     """Order entries so boot-hot files pack tightly at offset 0 of the ROFS ZIP."""
     p = entry.rel_lower
@@ -483,7 +498,8 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     if is_install_metadata_entry(p):
         return (0, 0, p)
 
-    # Tier 1: core Symbian server boot registries, starter scripts, plugins, and framework resources/DLLs.
+    # Tier 1: core Symbian server boot registries, applist localization resources,
+    # starter scripts, plugins, and framework resources/DLLs.
     if p.startswith((
         "private/10202be9/",
         "private/10205054/",
@@ -492,29 +508,52 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
         "private/10003b20/",
         "private/10207114/",
         "sys/hash/",
-        "system/data/",
     )) or p.startswith(_CORE_RESOURCE_PREFIXES):
         return (1, 0, p)
+
+    # Keep applist localization resources (.rsc/.r01 first, then CJK locales) tightly packed
+    # in Tier 1, completely separated from megabytes of resource/apps/*.mif and *.mbm icons.
+    if p.startswith("resource/apps/") and _LOCALE_RSC_RE.search(p):
+        if p.endswith((".rsc", ".r01")):
+            return (1, 1, p)
+        if p.endswith((".r31", ".r96", ".r158", ".r159")):
+            return (1, 2, p)
+        return (3, 2, p)
+
+    if p.startswith("system/data/"):
+        if p.startswith(_COLD_SYSTEM_DATA_PREFIXES) or p.endswith((".sis", ".sisx", ".jar")):
+            return (6, 0, p)
+        if len(entry.data) <= 32768:
+            return (1, 3, p)
+        return (5, 0, p)
 
     if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
         base = p.rsplit("/", 1)[-1]
         if base.startswith(_CORE_SYMBIAN_BIN_PREFIXES):
-            return (1, 1, p)
+            return (1, 4, p)
         return (4, 0, p)
 
     # Tier 2: active fonts (smaller Latin TTFs first, larger CJK font immediately after).
     if p.startswith("resource/fonts/"):
         return (2, len(entry.data), p)
 
-    # Tier 3: remaining UI / skins / default language resources.
-    if p.startswith("resource/skins/") or (
-        p.startswith("resource/")
-        and p.endswith((".rsc", ".r01", ".r31", ".r96", ".r158", ".r159", ".mbm", ".mif"))
-        and not p.startswith(("resource/help/", "resource/java/", "resource/messaging/", "resource/xhtml/"))
-    ):
+    # Tier 3: skins first (loaded at boot), then remaining primary-locale resources,
+    # then non-primary app locales, then icon/bitmap packs (.mif/.mbm).
+    if p.startswith("resource/skins/"):
         return (3, 0, p)
 
-    # Tier 6: cold OEM media, help, Java midlets, browser/messaging assets pushed to the tail.
+    if p.startswith("resource/") and not p.startswith((
+        "resource/help/",
+        "resource/java/",
+        "resource/messaging/",
+        "resource/xhtml/",
+    )):
+        if p.endswith((".rsc", ".r01", ".r31", ".r96", ".r158", ".r159")):
+            return (3, 1, p)
+        if p.endswith((".mbm", ".mif")):
+            return (3, 3, p)
+
+    # Tier 6: cold OEM media, installers, help, Java midlets, browser/messaging assets pushed to the tail.
     if p.startswith((
         "data/",
         "resource/help/",

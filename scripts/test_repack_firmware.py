@@ -154,6 +154,9 @@ class RepackFirmwareTest(unittest.TestCase):
         })
         rpkg_bytes = build_synthetic_rpkg([
             ("Z:\\data\\videos\\demo.mp4", b"OEM_VIDEO_" * 500),
+            ("Z:\\System\\data\\sis\\NokiaEmail.sisx", b"OEM_SISX__" * 500),
+            ("Z:\\resource\\apps\\Calendar_loc.r01", b"LOC_R01___" * 20),
+            ("Z:\\resource\\apps\\Calendar.mif", b"BIG_ICON__" * 500),
             ("Z:\\sys\\bin\\shared.dll", shared_dll),
             ("Z:\\sys\\bin\\override.dll", override_dll),
             ("Z:\\sys\\bin\\Hal.dll", hal_dll),
@@ -193,10 +196,15 @@ class RepackFirmwareTest(unittest.TestCase):
                 self.assertIn("sys/bin/Hal.dll", names)
                 self.assertIn("sys/bin/override.dll", names)
                 self.assertIn("data/videos/demo.mp4", names)
-                # Boot locality order: Tier 0 metadata < Tier 1 cenrep < Tier 2 fonts < Tier 4 sys/bin < Tier 6 data/videos
+                self.assertIn("System/data/sis/NokiaEmail.sisx", names)
+                # Boot locality order:
+                # Tier 0 metadata < Tier 1 cenrep < Tier 1 apps/*.r01 < Tier 2 fonts < Tier 3 apps/*.mif < Tier 4 sys/bin < Tier 6 cold OEM sisx/videos
                 self.assertLess(names.index("resource/versions/sw.txt"), names.index("private/10202be9/101f8765.cre"))
-                self.assertLess(names.index("private/10202be9/101f8765.cre"), names.index("resource/Fonts/HeiseiGothS60.ttf"))
-                self.assertLess(names.index("resource/Fonts/HeiseiGothS60.ttf"), names.index("sys/bin/override.dll"))
+                self.assertLess(names.index("private/10202be9/101f8765.cre"), names.index("resource/apps/Calendar_loc.r01"))
+                self.assertLess(names.index("resource/apps/Calendar_loc.r01"), names.index("resource/Fonts/HeiseiGothS60.ttf"))
+                self.assertLess(names.index("resource/Fonts/HeiseiGothS60.ttf"), names.index("resource/apps/Calendar.mif"))
+                self.assertLess(names.index("resource/apps/Calendar.mif"), names.index("sys/bin/override.dll"))
+                self.assertLess(names.index("sys/bin/override.dll"), names.index("System/data/sis/NokiaEmail.sisx"))
                 self.assertLess(names.index("sys/bin/override.dll"), names.index("data/videos/demo.mp4"))
 
             with open(out_rom, "rb") as f:
@@ -204,7 +212,7 @@ class RepackFirmwareTest(unittest.TestCase):
             self.assertEqual(gz_bytes[:2], b"\x1f\x8b")
             self.assertEqual(gzip.decompress(gz_bytes), rom_bytes)
 
-            # Verify --prune=safe drops OEM demo video while preserving fonts and sys/bin
+            # Verify --prune=safe drops OEM demo video & preinstalled sisx while preserving fonts and sys/bin
             out_zip_t2 = os.path.join(td, "rofs_t2.zip")
             stats_t2 = rf.repack_firmware(
                 rom_path=out_rom,  # also verify gzipped input ROM works
@@ -212,9 +220,10 @@ class RepackFirmwareTest(unittest.TestCase):
                 out_rofs_path=out_zip_t2,
                 prune_mode="safe",
             )
-            self.assertEqual(stats_t2["prunedT2Entries"], 1)
+            self.assertEqual(stats_t2["prunedT2Entries"], 2)
             with zipfile.ZipFile(out_zip_t2, "r") as zf:
                 self.assertNotIn("data/videos/demo.mp4", zf.namelist())
+                self.assertNotIn("System/data/sis/NokiaEmail.sisx", zf.namelist())
                 self.assertIn("resource/Fonts/HeiseiGothS60.ttf", zf.namelist())
                 self.assertIn("sys/bin/override.dll", zf.namelist())
 
