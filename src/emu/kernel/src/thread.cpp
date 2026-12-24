@@ -385,6 +385,7 @@ namespace eka2l1 {
 
             if (ldata) {
                 ar(ldata->tls_slots);
+                tls_cache_count_ = 0;
             }
         }
 
@@ -394,12 +395,14 @@ namespace eka2l1 {
         }
 
         void thread::destroy_tls_slots() {
+            tls_cache_count_ = 0;
             if (ldata) {
                 std::destroy_at(&ldata->tls_slots);
             }
         }
 
         void thread::create_tls_slots() {
+            tls_cache_count_ = 0;
             if (ldata) {
                 new (&ldata->tls_slots) decltype(ldata->tls_slots)();
             }
@@ -441,9 +444,43 @@ namespace eka2l1 {
             cleanup_detachs();
         }
 
+        void thread::promote_tls_cache(const tls_slot &slot) {
+            for (std::uint8_t i = 0; i < tls_cache_count_; ++i) {
+                if (tls_cache_[i].handle == slot.handle) {
+                    for (std::uint8_t j = i; j > 0; --j) {
+                        tls_cache_[j] = tls_cache_[j - 1];
+                    }
+                    tls_cache_[0] = slot;
+                    return;
+                }
+            }
+
+            const std::uint8_t limit = (tls_cache_count_ < TLS_CACHE_CAPACITY)
+                ? tls_cache_count_++
+                : static_cast<std::uint8_t>(TLS_CACHE_CAPACITY - 1);
+            for (std::uint8_t j = limit; j > 0; --j) {
+                tls_cache_[j] = tls_cache_[j - 1];
+            }
+            tls_cache_[0] = slot;
+        }
+
         std::optional<tls_slot> thread::get_tls_slot_no_uid(const std::uint32_t handle) {
+            for (std::uint8_t i = 0; i < tls_cache_count_; ++i) {
+                if (tls_cache_[i].handle == handle) {
+                    const tls_slot hit = tls_cache_[i];
+                    if (i != 0) {
+                        for (std::uint8_t j = i; j > 0; --j) {
+                            tls_cache_[j] = tls_cache_[j - 1];
+                        }
+                        tls_cache_[0] = hit;
+                    }
+                    return hit;
+                }
+            }
+
             auto tls_slot_iterator = ldata->tls_slots.find(handle);
             if (tls_slot_iterator != ldata->tls_slots.end()) {
+                promote_tls_cache(tls_slot_iterator->second);
                 return tls_slot_iterator->second;
             }
 
@@ -451,15 +488,44 @@ namespace eka2l1 {
         }
 
         std::optional<tls_slot> thread::get_tls_slot(const std::uint32_t handle, const std::uint32_t dll_uid) {
+            for (std::uint8_t i = 0; i < tls_cache_count_; ++i) {
+                if (tls_cache_[i].handle == handle) {
+                    const tls_slot hit = tls_cache_[i];
+                    if (i != 0) {
+                        for (std::uint8_t j = i; j > 0; --j) {
+                            tls_cache_[j] = tls_cache_[j - 1];
+                        }
+                        tls_cache_[0] = hit;
+                    }
+                    if (hit.uid == dll_uid) {
+                        return hit;
+                    }
+                    return std::nullopt;
+                }
+            }
+
             auto tls_slot_iterator = ldata->tls_slots.find(handle);
-            if ((tls_slot_iterator != ldata->tls_slots.end()) && (tls_slot_iterator->second.uid == dll_uid)) {
-                return tls_slot_iterator->second;
+            if (tls_slot_iterator != ldata->tls_slots.end()) {
+                promote_tls_cache(tls_slot_iterator->second);
+                if (tls_slot_iterator->second.uid == dll_uid) {
+                    return tls_slot_iterator->second;
+                }
             }
 
             return std::nullopt;
         }
 
         void thread::close_tls_slot(const std::uint32_t handle) {
+            for (std::uint8_t i = 0; i < tls_cache_count_; ++i) {
+                if (tls_cache_[i].handle == handle) {
+                    for (std::uint8_t j = i; j + 1 < tls_cache_count_; ++j) {
+                        tls_cache_[j] = tls_cache_[j + 1];
+                    }
+                    --tls_cache_count_;
+                    break;
+                }
+            }
+
             auto tls_slot_iterator = ldata->tls_slots.find(handle);
             if (tls_slot_iterator != ldata->tls_slots.end()) {
                 ldata->tls_slots.erase(tls_slot_iterator);
@@ -472,6 +538,7 @@ namespace eka2l1 {
                 tls_slot_iterator->second.pointer = value;
                 tls_slot_iterator->second.handle = handle;
                 tls_slot_iterator->second.uid = dll_uid;
+                promote_tls_cache(tls_slot_iterator->second);
 
                 return true;
             }
@@ -488,6 +555,7 @@ namespace eka2l1 {
             slot_info.pointer = value;
 
             ldata->tls_slots.emplace(handle, slot_info);
+            promote_tls_cache(slot_info);
             return true;
         }
 

@@ -11,6 +11,7 @@
 #include <common/bytes.h>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -254,13 +255,17 @@ namespace eka2l1::arm {
                 std::uint32_t execute_addr { r12l1::TLB_INVALID_ADDR };
                 std::uint8_t* host_base {};
             };
+            static constexpr std::uint32_t RECENT_BITS = 13;
+            static constexpr std::uint32_t RECENT_COUNT = 1u << RECENT_BITS;
+            static constexpr std::uint32_t RECENT_MASK = RECENT_COUNT - 1u;
+            static constexpr std::size_t MAX_CODE_PAGES = 8192;
             std::unordered_map<std::uint64_t, code_page> pages_;
-            std::array<code_page*, 2048> recent_ {};
+            std::array<code_page*, RECENT_COUNT> recent_ {};
             thread_context state_ {};
             fast_tlb_entry ftlb_[FTLB_COUNT] {};
             exec_tlb_entry etlb_[FTLB_COUNT] {};
             exclusive_monitor* monitor_;
-            std::uint32_t asid_ {}, retired_ {};
+            std::uint32_t asid_ {}, retired_ {}, page_gen_ {};
             bool tagged_ {};
             std::atomic<bool> stopped_ {};
 
@@ -338,26 +343,31 @@ namespace eka2l1::arm {
                 }
             }
 
-            unsigned page_slot(std::uint32_t page, bool thumb) const {
-                return ((page * 0x9e3779b9u) >> 21) ^ ((asid_ * 31u + thumb) & 2047);
+            [[gnu::always_inline]] inline unsigned page_slot(std::uint32_t page, bool thumb) const {
+                return (((page * 0x9e3779b9u) >> (32 - RECENT_BITS)) ^ (asid_ * 31u + thumb)) & RECENT_MASK;
             }
 
-            code_page& lookup_page(std::uint32_t page, bool thumb) {
-                const auto key = (std::uint64_t(asid_) << 21) | (page << 1) | unsigned(thumb);
-                auto& recent = recent_[page_slot(page, thumb)];
-                if (recent && recent->key == key)
-                    return *recent;
+            [[gnu::noinline]] code_page& lookup_page_slow(std::uint64_t key, code_page*& recent_slot) {
                 auto found = pages_.find(key);
                 if (found == pages_.end()) {
-                    if (pages_.size() == 2048) {
+                    if (pages_.size() == MAX_CODE_PAGES) {
                         recent_.fill(nullptr);
                         pages_.clear();
+                        ++page_gen_;
                     }
                     found = pages_.try_emplace(key).first;
                     found->second.key = key;
                 }
-                recent = &found->second;
-                return *recent;
+                recent_slot = &found->second;
+                return *recent_slot;
+            }
+
+            [[gnu::always_inline]] inline code_page& lookup_page(std::uint32_t page, bool thumb) {
+                const auto key = (std::uint64_t(asid_) << 21) | (page << 1) | unsigned(thumb);
+                auto& recent = recent_[page_slot(page, thumb)];
+                if (recent && recent->key == key) [[likely]]
+                    return *recent;
+                return lookup_page_slow(key, recent);
             }
 
             instruction fetch(address pc, bool thumb) {
@@ -383,6 +393,8 @@ namespace eka2l1::arm {
                     state_.fpscr = vfp_apply_exceptions(exceptions, bits, state_.fpscr);
             }
 
+            [[gnu::noinline]] bool decode_arm_page_slot(code_page& slot, std::uint32_t base);
+            [[gnu::noinline]] bool decode_thumb_page_slot(code_page& slot, std::uint32_t base);
             [[gnu::noinline]] void run_arm_page(std::uint32_t budget);
             [[gnu::noinline]] void run_thumb_page(std::uint32_t budget);
 
@@ -451,24 +463,24 @@ namespace eka2l1::arm {
                     clear_instruction_cache();
             }
             void set_asid(std::uint32_t asid) override {
-                asid_ = asid;
+                if (asid_ != asid) {
+                    asid_ = asid;
+                    ++page_gen_;
+                }
                 tagged_ = true;
             }
             void clear_instruction_cache() override {
                 recent_.fill(nullptr);
                 pages_.clear();
+                ++page_gen_;
             }
             void imb_range(address, std::size_t) override { clear_instruction_cache(); }
             void flush_tlb() override {
-                for (auto& e : ftlb_) {
-                    e.read_addr = r12l1::TLB_INVALID_ADDR;
-                    e.write_addr = r12l1::TLB_INVALID_ADDR;
-                    e.host_bias = 0;
-                }
-                for (auto& e : etlb_) {
-                    e.execute_addr = r12l1::TLB_INVALID_ADDR;
-                    e.host_base = nullptr;
-                }
+                static_assert(r12l1::TLB_INVALID_ADDR == 0xffffffffu);
+                static_assert(std::is_trivially_copyable_v<fast_tlb_entry>);
+                static_assert(std::is_trivially_copyable_v<exec_tlb_entry>);
+                std::memset(ftlb_, 0xff, sizeof(ftlb_));
+                std::memset(etlb_, 0xff, sizeof(etlb_));
             }
             void set_tlb_page(address addr, std::uint8_t* ptr, prot perm) override {
                 const std::size_t idx = tlb_idx(addr);
@@ -520,7 +532,7 @@ namespace eka2l1::arm {
             switch (op.code) {
             case other: case data: case hint: case dual_multiply: case vfp_math: case vfp_fmstat:
             case word_loop_entry: case lut_loop_entry: case branch: case branch_local: case call: case call_local:
-            case page_end: case widen_integer: case ldr_pc_literal:
+            case page_end: case widen_integer: case ldr_pc_literal: case svc:
                 break;
             case mov_i: case movs_i: case ldr_pc_rel: case add_pc_imm: case mov_pc: case vmov_from: case vmov_to:
                 op.d <<= 2;
@@ -562,62 +574,75 @@ namespace eka2l1::arm {
             }
         }
 
+        bool interpreter::decode_arm_page_slot(code_page& slot, std::uint32_t base) {
+            const auto& entry = etlb_[tlb_idx(base)];
+            if (entry.execute_addr != base)
+                return false;
+            auto arm_ops = std::make_unique_for_overwrite<arm_op[]>(1025);
+            for (unsigned i = 0; i < 1024; ++i) {
+                std::uint32_t bits;
+                std::memcpy(&bits, entry.host_base + 4 * i, 4);
+                arm_ops[i] = decode_arm_page(bits);
+                const auto branch = arm_ops[i];
+                if (branch.code == arm_code::branch && branch.value > 0u - word_loop::capacity
+                    && i >= 0u - branch.value) {
+                    const auto start = i + branch.value;
+                    if (auto loop = analyze_word_loop(arm_ops.get() + start, 1 - branch.value)) {
+                        loop->first_prescaled = loop->body[0];
+                        prescale_arm_op(loop->first_prescaled);
+                        arm_ops[start].code = arm_code::word_loop_entry;
+                        arm_ops[start].cond = 16;
+                        arm_ops[start].value = static_cast<unsigned>(slot.loops.size());
+                        slot.loops.push_back(*loop);
+                    } else if (branch.cond == 1 && branch.value == static_cast<std::uint32_t>(-12)) {
+                        if (auto lut = analyze_arm_lut_loop(arm_ops.get() + start)) {
+                            lut->first_prescaled = arm_ops[start];
+                            prescale_arm_op(lut->first_prescaled);
+                            arm_ops[start].code = arm_code::lut_loop_entry;
+                            arm_ops[start].cond = 17;
+                            arm_ops[start].value = static_cast<unsigned>(slot.arm_lut_loops.size());
+                            slot.arm_lut_loops.push_back(*lut);
+                        }
+                    }
+                }
+            }
+            for (unsigned i = 0; i < 1024; ++i) {
+                auto& op = arm_ops[i];
+                if (op.code == arm_code::branch || op.code == arm_code::call) {
+                    const auto target_idx = static_cast<std::int32_t>(i) + static_cast<std::int32_t>(op.value);
+                    if (static_cast<std::uint32_t>(target_idx) < 1024u) {
+                        op.code = (op.code == arm_code::call) ? arm_code::call_local : arm_code::branch_local;
+                        op.value = static_cast<std::uint32_t>(target_idx);
+                    }
+                }
+            }
+            for (unsigned i = 1; i < 1024; ++i)
+                fuse_arm(arm_ops[i - 1], arm_ops[i]);
+            for (unsigned i = 0; i < 1024; ++i)
+                prescale_arm_op(arm_ops[i]);
+            for (unsigned i = 0; i + 2 < 1024; ++i)
+                fuse_arm_block(arm_ops.get() + i, 1024 - i);
+            arm_ops[1024] = { .code = arm_code::page_end, .cond = 14 };
+            slot.arm_ops = std::move(arm_ops);
+            return true;
+        }
+
         void interpreter::run_arm_page(std::uint32_t budget) {
             const auto start = state_.get_pc();
             auto base = start & ~4095u;
             auto* slot_ptr = &lookup_page(base >> 12, false);
-            if (!slot_ptr->arm_ops) {
-                const auto& entry = etlb_[tlb_idx(base)];
-                if (entry.execute_addr != base)
+            if (!slot_ptr->arm_ops) [[unlikely]] {
+                if (!decode_arm_page_slot(*slot_ptr, base))
                     return;
-                slot_ptr->arm_ops = std::make_unique_for_overwrite<arm_op[]>(1025);
-                for (unsigned i = 0; i < 1024; ++i) {
-                    std::uint32_t bits;
-                    std::memcpy(&bits, entry.host_base + 4 * i, 4);
-                    slot_ptr->arm_ops[i] = decode_arm_page(bits);
-                    const auto branch = slot_ptr->arm_ops[i];
-                    if (branch.code == arm_code::branch && branch.value > 0u - word_loop::capacity
-                        && i >= 0u - branch.value) {
-                        const auto start = i + branch.value;
-                        if (auto loop = analyze_word_loop(slot_ptr->arm_ops.get() + start, 1 - branch.value)) {
-                            loop->first_prescaled = loop->body[0];
-                            prescale_arm_op(loop->first_prescaled);
-                            slot_ptr->arm_ops[start].code = arm_code::word_loop_entry;
-                            slot_ptr->arm_ops[start].cond = 16;
-                            slot_ptr->arm_ops[start].value = static_cast<unsigned>(slot_ptr->loops.size());
-                            slot_ptr->loops.push_back(*loop);
-                        } else if (branch.cond == 1 && branch.value == static_cast<std::uint32_t>(-12)) {
-                            if (auto lut = analyze_arm_lut_loop(slot_ptr->arm_ops.get() + start)) {
-                                lut->first_prescaled = slot_ptr->arm_ops[start];
-                                prescale_arm_op(lut->first_prescaled);
-                                slot_ptr->arm_ops[start].code = arm_code::lut_loop_entry;
-                                slot_ptr->arm_ops[start].cond = 17;
-                                slot_ptr->arm_ops[start].value = static_cast<unsigned>(slot_ptr->arm_lut_loops.size());
-                                slot_ptr->arm_lut_loops.push_back(*lut);
-                            }
-                        }
-                    }
-                }
-                for (unsigned i = 0; i < 1024; ++i) {
-                    auto& op = slot_ptr->arm_ops[i];
-                    if (op.code == arm_code::branch || op.code == arm_code::call) {
-                        const auto target_idx = static_cast<std::int32_t>(i) + static_cast<std::int32_t>(op.value);
-                        if (static_cast<std::uint32_t>(target_idx) < 1024u) {
-                            op.code = (op.code == arm_code::call) ? arm_code::call_local : arm_code::branch_local;
-                            op.value = static_cast<std::uint32_t>(target_idx);
-                        }
-                    }
-                }
-                for (unsigned i = 1; i < 1024; ++i)
-                    fuse_arm(slot_ptr->arm_ops[i - 1], slot_ptr->arm_ops[i]);
-                for (unsigned i = 0; i < 1024; ++i)
-                    prescale_arm_op(slot_ptr->arm_ops[i]);
-                for (unsigned i = 0; i + 2 < 1024; ++i)
-                    fuse_arm_block(slot_ptr->arm_ops.get() + i, 1024 - i);
-                slot_ptr->arm_ops[1024] = { .code = arm_code::page_end, .cond = 14 };
             }
             const auto* ops = slot_ptr->arm_ops.get();
             const auto* cur = ops + ((start & 4095) >> 2);
+            auto pc_off = [&ops](const arm_op* p) -> std::uint32_t {
+                static_assert(sizeof(arm_op) == 12);
+                const auto diff = static_cast<std::uint32_t>(
+                    reinterpret_cast<std::uintptr_t>(p) - reinterpret_cast<std::uintptr_t>(ops));
+                return diff * 0xaaaaaaabu; // exact (diff / 12) * 4 since 3 * 0xaaaaaaab == 1 (mod 2^32)
+            };
             auto& regs = state_.cpu_registers;
             auto* const regs_b = reinterpret_cast<std::uint8_t*>(regs.data());
             auto reg = [regs_b](std::uint32_t off) -> std::uint32_t& {
@@ -736,7 +761,7 @@ namespace eka2l1::arm {
                     } else if constexpr (Code == data) {
                         auto tmp_flags = flags;
                         data_processing(op.value, regs, tmp_flags,
-                            base + 4 * (static_cast<std::uint32_t>(cur - ops) + completed), 4);
+                            base + pc_off(cur) + 4u * completed, 4);
                         flags = tmp_flags;
                     } else {
                         arithmetic.template operator()<Code>(op);
@@ -878,7 +903,7 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(data) {
                     auto tmp_flags = flags;
                     const auto next = data_processing(op.value, regs, tmp_flags,
-                        base + 4 * static_cast<std::uint32_t>(cur - ops), 4);
+                        base + pc_off(cur), 4);
                     flags = tmp_flags;
                     if (op.flags) [[unlikely]] {
                         jump_target = next;
@@ -889,7 +914,7 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(vfp_load)
                 EKALYNX_CASE(vfp_store) {
                     const bool store = op.code == vfp_store;
-                    const auto address = op.a == 60 ? base + 4 * static_cast<std::uint32_t>(cur - ops) + 8 : reg(op.a);
+                    const auto address = op.a == 60 ? base + pc_off(cur) + 8u : reg(op.a);
                     const auto updated = address + op.value;
                     const auto bytes = 4u * op.shift;
                     auto* memory = ptr(op.flags & 1 ? address : updated, bytes, store);
@@ -925,10 +950,10 @@ namespace eka2l1::arm {
                     reg(op.d) = !monitor_->exclusive_write32(this, reg(op.a), reg(op.b));
                     break;
                 EKALYNX_CASE(add_pc_imm)
-                    reg(op.d) = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8u + op.value;
+                    reg(op.d) = base + pc_off(cur) + 8u + op.value;
                     break;
                 EKALYNX_CASE(mov_pc)
-                    reg(op.d) = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8u;
+                    reg(op.d) = base + pc_off(cur) + 8u;
                     break;
                 EKALYNX_CASE(mov_pc_r) {
                     jump_target = reg(op.b) & ~3u;
@@ -1015,10 +1040,45 @@ namespace eka2l1::arm {
                     break;
                 EKALYNX_CASE(page_end)
                     goto done;
+                EKALYNX_CASE(svc) {
+                    const auto next_pc = base + pc_off(cur) + 4u;
+                    --remaining;
+                    retired_ = budget - remaining;
+                    state_.cpsr = flags;
+                    regs[15] = next_pc;
+                    const auto gen = page_gen_;
+                    system_call_handler(op.value);
+                    monitor_->clear_exclusive();
+                    if (stopped_.load(std::memory_order_relaxed) || !remaining)
+                        return;
+                    flags = state_.cpsr;
+                    if (flags & (T | 0x200u))
+                        return;
+                    const auto target = regs[15];
+                    if (target == next_pc && page_gen_ == gen) [[likely]] {
+                        ++cur;
+                        continue;
+                    }
+                    if ((target & 3u) || page_gen_ != gen)
+                        return;
+                    const auto next_base = target & ~4095u;
+                    if (next_base == base) {
+                        cur = ops + ((target - base) >> 2);
+                        continue;
+                    }
+                    auto& next_slot = lookup_page(next_base >> 12, false);
+                    if (!next_slot.arm_ops) [[unlikely]]
+                        return;
+                    base = next_base;
+                    slot_ptr = &next_slot;
+                    ops = next_slot.arm_ops.get();
+                    cur = ops + ((target - base) >> 2);
+                    continue;
+                }
                 EKALYNX_CASE(word_loop_entry)
                 EKALYNX_CASE(lut_loop_entry)
                 EKALYNX_CASE(other) {
-                    const auto pc = base + 4 * static_cast<std::uint32_t>(cur - ops);
+                    const auto pc = base + pc_off(cur);
                     retired_ = budget - remaining + 1;
                     state_.cpsr = flags;
                     state_.set_pc(pc);
@@ -1209,22 +1269,22 @@ namespace eka2l1::arm {
                     break;
                 }
                 EKALYNX_CASE(call_local)
-                    regs[14] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 4;
+                    regs[14] = base + pc_off(cur) + 4u;
                     [[fallthrough]];
                 EKALYNX_CASE(branch_local)
                     cur = ops + op.value;
                     --remaining;
                     continue;
                 EKALYNX_CASE(call)
-                    regs[14] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 4;
+                    regs[14] = base + pc_off(cur) + 4u;
                     [[fallthrough]];
                 EKALYNX_CASE(branch) {
-                    jump_target = base + 4 * (static_cast<std::uint32_t>(cur - ops) + op.value);
+                    jump_target = base + pc_off(cur) + 4u * op.value;
                     goto do_jump_arm;
                 }
                 EKALYNX_CASE(ldr_pc_rel) {
                     if (!transfer.template operator()<false, false>(
-                            base + 4 * static_cast<std::uint32_t>(cur - ops) + op.value, reg(op.d)))
+                            base + pc_off(cur) + op.value, reg(op.d)))
                         goto done;
                     break;
                 }
@@ -1245,18 +1305,18 @@ namespace eka2l1::arm {
                         reg(op.a) = addr + op.value;
                     } else if (op.code == ldr_pc_literal) {
                         if (!transfer.template operator()<false, false>(
-                                base + 4 * static_cast<std::uint32_t>(cur - ops) + op.value, target))
+                                base + pc_off(cur) + op.value, target))
                             goto done;
                     } else if (op.code == ldr_pc_table) {
                         const auto offset = 8 + (reg(op.b) << op.shift);
                         if (!transfer.template operator()<false, false>(
-                                base + 4 * static_cast<std::uint32_t>(cur - ops) + offset, target))
+                                base + pc_off(cur) + offset, target))
                             goto done;
                     } else {
                         target = reg(op.b);
                     }
                     if (op.code == blx)
-                        regs[14] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 4;
+                        regs[14] = base + pc_off(cur) + 4u;
                     if (target & 1) {
                         retired_ = budget - remaining + 1;
                         state_.cpsr = flags | T;
@@ -1487,7 +1547,7 @@ namespace eka2l1::arm {
                     auto* p = ptr(start_addr, bytes, store);
                     if (p) [[likely]] {
                         if (store && (op.value & 0x8000))
-                            regs[15] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8;
+                            regs[15] = base + pc_off(cur) + 8u;
                         for (auto mask = op.value; mask; mask &= mask - 1, p += 4) {
                             auto& r = regs[std::countr_zero(mask)];
                             if (store)
@@ -1508,7 +1568,7 @@ namespace eka2l1::arm {
                             || (store ? e1.write_addr : e1.read_addr) != page1)
                             goto done;
                         if (store && (op.value & 0x8000))
-                            regs[15] = base + 4 * static_cast<std::uint32_t>(cur - ops) + 8;
+                            regs[15] = base + pc_off(cur) + 8u;
                         auto addr = start_addr;
                         for (auto mask = op.value; mask; mask &= mask - 1, addr += 4) {
                             auto& r = regs[std::countr_zero(mask)];
@@ -1558,7 +1618,7 @@ namespace eka2l1::arm {
                             --remaining;
                             continue;
                         }
-                        jump_target = base + 4 * (static_cast<std::uint32_t>(cur - ops) + br.value);
+                        jump_target = base + pc_off(cur) + 4u * br.value;
                         goto do_jump_arm;
                     }
                 }
@@ -1589,34 +1649,41 @@ namespace eka2l1::arm {
         done:
             retired_ = budget - remaining;
             state_.cpsr = flags;
-            state_.set_pc(base + 4 * static_cast<std::uint32_t>(cur - ops));
+            state_.set_pc(base + pc_off(cur));
+        }
+
+        bool interpreter::decode_thumb_page_slot(code_page& slot, std::uint32_t base) {
+            const auto& entry = etlb_[tlb_idx(base)];
+            if (entry.execute_addr != base)
+                return false;
+            auto thumb_ops = std::make_unique_for_overwrite<thumb::op[]>(2048);
+            for (unsigned i = 0; i < 2048; ++i) {
+                std::uint16_t bits;
+                std::memcpy(&bits, entry.host_base + 2 * i, sizeof(bits));
+                thumb_ops[i] = thumb::decode(bits);
+            }
+            for (unsigned i = 0; i + 11 <= 2048; ++i) {
+                thumb::lut_loop_desc desc {};
+                if (slot.thumb_loops.size() < 255
+                    && thumb::match_lut_loop(thumb_ops.get(), i, 2048, desc)) {
+                    thumb_ops[i].kind = thumb::code::lut_loop;
+                    thumb_ops[i].rhs = static_cast<std::uint8_t>(slot.thumb_loops.size());
+                    slot.thumb_loops.push_back(desc);
+                }
+            }
+            for (unsigned i = 1; i < 2048; ++i)
+                thumb::fuse(thumb_ops[i - 1], thumb_ops[i]);
+            slot.thumb_ops = std::move(thumb_ops);
+            return true;
         }
 
         void interpreter::run_thumb_page(std::uint32_t budget) {
             const auto start = state_.get_pc();
             auto base = start & ~4095u;
             auto* slot_ptr = &lookup_page(base >> 12, true);
-            if (!slot_ptr->thumb_ops) {
-                const auto& entry = etlb_[tlb_idx(base)];
-                if (entry.execute_addr != base)
+            if (!slot_ptr->thumb_ops) [[unlikely]] {
+                if (!decode_thumb_page_slot(*slot_ptr, base))
                     return;
-                slot_ptr->thumb_ops = std::make_unique_for_overwrite<thumb::op[]>(2048);
-                for (unsigned i = 0; i < 2048; ++i) {
-                    std::uint16_t bits;
-                    std::memcpy(&bits, entry.host_base + 2 * i, sizeof(bits));
-                    slot_ptr->thumb_ops[i] = thumb::decode(bits);
-                }
-                for (unsigned i = 0; i + 11 <= 2048; ++i) {
-                    thumb::lut_loop_desc desc {};
-                    if (slot_ptr->thumb_loops.size() < 255
-                        && thumb::match_lut_loop(slot_ptr->thumb_ops.get(), i, 2048, desc)) {
-                        slot_ptr->thumb_ops[i].kind = thumb::code::lut_loop;
-                        slot_ptr->thumb_ops[i].rhs = static_cast<std::uint8_t>(slot_ptr->thumb_loops.size());
-                        slot_ptr->thumb_loops.push_back(desc);
-                    }
-                }
-                for (unsigned i = 1; i < 2048; ++i)
-                    thumb::fuse(slot_ptr->thumb_ops[i - 1], slot_ptr->thumb_ops[i]);
             }
             auto& regs = state_.cpu_registers;
             const auto* const ftlb = ftlb_;

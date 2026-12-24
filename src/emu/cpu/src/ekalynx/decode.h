@@ -387,6 +387,7 @@ namespace eka2l1::arm::ekalynx {
     X(alu_reg_shift) \
     X(lut_loop_entry) \
     X(ldr_pair) \
+    X(svc) \
     EKALYNX_ARM_BLOCKS(EKALYNX_ARM_BLOCK_CODE, X) \
     X(page_end)
     enum class arm_code : std::uint8_t {
@@ -412,6 +413,13 @@ namespace eka2l1::arm::ekalynx {
         case opcode::hint:
             op.code = arm_code::hint;
             return op;
+        case opcode::supervisor:
+            if (ins.condition != 15) {
+                op.code = arm_code::svc;
+                op.value = bits & 0xffffffu;
+                return op;
+            }
+            break;
         case opcode::dual_multiply:
             op.code = arm_code::dual_multiply;
             op.value = bits;

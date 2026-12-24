@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -199,7 +200,12 @@ namespace eka2l1 {
             chunk_ptr local_data_chunk;
 
             thread_local_data *ldata;
+            static constexpr std::size_t TLS_CACHE_CAPACITY = 8;
+            std::array<tls_slot, TLS_CACHE_CAPACITY> tls_cache_{};
+            std::uint8_t tls_cache_count_ = 0;
             thread_scheduler *scheduler;
+
+            void promote_tls_cache(const tls_slot &slot);
 
             sema_ptr request_sema;
             std::uint32_t flags;
