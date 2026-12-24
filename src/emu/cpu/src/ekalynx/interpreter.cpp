@@ -1,6 +1,7 @@
 // Copyright (c) 2026 EKA2L1 Team. Licensed under GPLv2 or later.
 #include "decode.h"
 #include "dsp.h"
+#include "jit_runtime.h"
 #include "thumb.h"
 #include "word_loop.h"
 #include <atomic>
@@ -237,20 +238,9 @@ namespace eka2l1::arm {
                 std::unique_ptr<thumb::op[]> thumb_ops;
                 std::vector<thumb::lut_loop_desc> thumb_loops;
             };
-            static constexpr std::uint32_t FTLB_BITS = 12;
-            static constexpr std::uint32_t FTLB_COUNT = 1u << FTLB_BITS;
-            static constexpr std::uint32_t FTLB_MASK = FTLB_COUNT - 1u;
             [[gnu::always_inline]] static constexpr std::size_t tlb_idx(std::uint32_t addr) {
                 return ((addr >> 12) ^ (addr >> 24)) & FTLB_MASK;
             }
-            struct fast_tlb_entry {
-                std::uint32_t read_addr { r12l1::TLB_INVALID_ADDR };
-                std::uint32_t write_addr { r12l1::TLB_INVALID_ADDR };
-                std::uintptr_t host_bias {};
-#if UINTPTR_MAX <= 0xffffffffu
-                std::uint32_t pad {};
-#endif
-            };
             struct exec_tlb_entry {
                 std::uint32_t execute_addr { r12l1::TLB_INVALID_ADDR };
                 std::uint8_t* host_base {};
@@ -261,13 +251,48 @@ namespace eka2l1::arm {
             static constexpr std::size_t MAX_CODE_PAGES = 8192;
             std::unordered_map<std::uint64_t, code_page> pages_;
             std::array<code_page*, RECENT_COUNT> recent_ {};
-            thread_context state_ {};
-            fast_tlb_entry ftlb_[FTLB_COUNT] {};
+            jit_state js_ {};
+            thread_context& state_ { js_.state };
+            fast_tlb_entry (&ftlb_)[FTLB_COUNT] { js_.ftlb };
             exec_tlb_entry etlb_[FTLB_COUNT] {};
+            jit_runtime jit_ {};
             exclusive_monitor* monitor_;
             std::uint32_t asid_ {}, retired_ {}, page_gen_ {};
             bool tagged_ {};
             std::atomic<bool> stopped_ {};
+
+            static std::uint64_t jit_rd8(jit_state* js, std::uint32_t addr) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                std::uint8_t v = 0;
+                return self->read_8bit(addr, &v) ? ((1ull << 32) | v) : 0ull;
+            }
+            static std::uint64_t jit_rd16(jit_state* js, std::uint32_t addr) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                std::uint16_t v = 0;
+                return self->read_16bit(addr, &v) ? ((1ull << 32) | v) : 0ull;
+            }
+            static std::uint64_t jit_rd32(jit_state* js, std::uint32_t addr) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                std::uint32_t v = 0;
+                return self->read_32bit(addr, &v) ? ((1ull << 32) | v) : 0ull;
+            }
+            static std::uint32_t jit_wr8(jit_state* js, std::uint32_t addr, std::uint32_t val) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                std::uint8_t v = static_cast<std::uint8_t>(val);
+                return self->write_8bit(addr, &v) ? 1u : 0u;
+            }
+            static std::uint32_t jit_wr16(jit_state* js, std::uint32_t addr, std::uint32_t val) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                std::uint16_t v = static_cast<std::uint16_t>(val);
+                return self->write_16bit(addr, &v) ? 1u : 0u;
+            }
+            static std::uint32_t jit_wr32(jit_state* js, std::uint32_t addr, std::uint32_t val) {
+                auto* self = static_cast<interpreter*>(js->owner);
+                return self->write_32bit(addr, &val) ? 1u : 0u;
+            }
+            static void jit_vfp_math(jit_state* js, std::uint32_t bits) {
+                static_cast<interpreter*>(js->owner)->execute_vfp_arithmetic(bits);
+            }
 
             void exchange(std::uint32_t target) {
                 const bool thumb = target & 1;
@@ -401,14 +426,28 @@ namespace eka2l1::arm {
             void execute(instruction op, std::uint32_t pc, unsigned size);
 
         public:
-            explicit interpreter(exclusive_monitor* monitor)
+            explicit interpreter(exclusive_monitor* monitor, bool enable_jit = true, std::uint32_t hot_threshold = 16)
                 : monitor_(monitor) {
+                js_.owner = this;
                 state_.cpsr = 0x10;
                 state_.set_sp(0x10000000);
+                jit_helpers helpers {};
+                helpers.rd8 = &jit_rd8;
+                helpers.rd16 = &jit_rd16;
+                helpers.rd32 = &jit_rd32;
+                helpers.wr8 = &jit_wr8;
+                helpers.wr16 = &jit_wr16;
+                helpers.wr32 = &jit_wr32;
+                helpers.vfp_math = &jit_vfp_math;
+                jit_.init(helpers, enable_jit, hot_threshold);
+            }
+            ~interpreter() override {
+                jit_.reset_all();
             }
             void run(std::uint32_t budget) override {
                 stopped_ = false;
                 retired_ = 0;
+                bool skip_jit_once = false;
                 while (!stopped_ && retired_ < budget) {
                     const bool thumb = state_.cpsr & T;
                     const auto pc = state_.get_pc() & (thumb ? ~1u : ~3u);
@@ -431,12 +470,67 @@ namespace eka2l1::arm {
                                 }
                             }
                         }
+                        const std::uint32_t rem = budget - retired_;
+                        bool jit_rejected_here = false;
+                        if (!skip_jit_once && jit_.enabled() && rem >= 32u) {
+                            std::uint32_t slot = jit_.lookup_l1(pc, thumb, asid_);
+                            if (slot == 0 && jit_.bump_hot(pc, thumb)) {
+                                const auto base = pc & ~4095u;
+                                const auto& ee = etlb_[tlb_idx(base)];
+                                if (ee.execute_addr == base) {
+                                    auto& cp = lookup_page(base >> 12, thumb);
+                                    if (thumb) {
+                                        if (!cp.thumb_ops)
+                                            decode_thumb_page_slot(cp, base);
+                                    } else {
+                                        if (!cp.arm_ops)
+                                            decode_arm_page_slot(cp, base);
+                                    }
+                                    if (thumb ? static_cast<bool>(cp.thumb_ops) : static_cast<bool>(cp.arm_ops)) {
+                                        slot = jit_.lookup_or_compile(pc, thumb, asid_, ee.host_base,
+                                            cp.arm_ops.get(), cp.thumb_ops.get(), is_read_only, is_shared_rom);
+                                    }
+                                }
+                            }
+                            if (slot == jit_runtime::REJECTED_SLOT) {
+                                jit_rejected_here = true;
+                            } else if (slot != 0) {
+                                const std::uint32_t slice = std::min(rem, 16384u);
+                                const std::uint32_t done = jit_.dispatch(slot, &js_, slice);
+                                retired_ += done;
+                                if (js_.exit_flag) {
+                                    skip_jit_once = true;
+                                    if (done > 0)
+                                        continue;
+                                } else if (done > 0) {
+                                    continue;
+                                }
+                            }
+                        }
+                        const bool single_step_bail = skip_jit_once;
+                        skip_jit_once = false;
                         const auto before = retired_;
+                        std::uint32_t tier0_slice;
 #if defined(__EMSCRIPTEN__)
-                        const auto limit = before + std::min(budget - before, 16384u);
+                        if (single_step_bail) {
+                            tier0_slice = 1u;
+                        } else if (jit_rejected_here && rem >= 32u) {
+                            const auto base = pc & ~4095u;
+                            auto& cp = lookup_page(base >> 12, thumb);
+                            const bool is_bulk = thumb
+                                ? (cp.thumb_ops && cp.thumb_ops[(pc & 4095u) >> 1].kind == thumb::code::lut_loop)
+                                : (cp.arm_ops && (cp.arm_ops[(pc & 4095u) >> 2].cond == 16
+                                    || cp.arm_ops[(pc & 4095u) >> 2].cond == 17));
+                            tier0_slice = is_bulk ? std::min(rem, 16384u) : 1u;
+                        } else {
+                            tier0_slice = std::min(rem, 16384u);
+                        }
 #else
-                        const auto limit = before + std::min(budget - before, 256u);
+                        (void)single_step_bail;
+                        (void)jit_rejected_here;
+                        tier0_slice = std::min(rem, 256u);
 #endif
+                        const auto limit = before + tier0_slice;
                         if (thumb)
                             run_thumb_page(limit);
                         else
@@ -473,13 +567,37 @@ namespace eka2l1::arm {
                 recent_.fill(nullptr);
                 pages_.clear();
                 ++page_gen_;
+                jit_.reset_all();
             }
-            void imb_range(address, std::size_t) override { clear_instruction_cache(); }
+            void imb_range(address addr, std::size_t size) override {
+                jit_.invalidate_range(addr, size);
+                if (pages_.empty())
+                    return;
+                const std::size_t eff_size = size ? size : 1u;
+                const std::uint64_t end64 = static_cast<std::uint64_t>(addr) + static_cast<std::uint64_t>(eff_size) - 1ull;
+                if (end64 >= 0x100000000ull || eff_size > 65536u) {
+                    recent_.fill(nullptr);
+                    pages_.clear();
+                    ++page_gen_;
+                    return;
+                }
+                const std::uint32_t first_page = addr >> 12;
+                const std::uint32_t last_page = static_cast<std::uint32_t>(end64) >> 12;
+                recent_.fill(nullptr);
+                for (auto it = pages_.begin(); it != pages_.end(); ) {
+                    const std::uint32_t p = static_cast<std::uint32_t>((it->first >> 1) & 0xfffffu);
+                    if (p >= first_page && p <= last_page)
+                        it = pages_.erase(it);
+                    else
+                        ++it;
+                }
+                ++page_gen_;
+            }
             void flush_tlb() override {
                 static_assert(r12l1::TLB_INVALID_ADDR == 0xffffffffu);
                 static_assert(std::is_trivially_copyable_v<fast_tlb_entry>);
                 static_assert(std::is_trivially_copyable_v<exec_tlb_entry>);
-                std::memset(ftlb_, 0xff, sizeof(ftlb_));
+                std::memset(js_.ftlb, 0xff, sizeof(js_.ftlb));
                 std::memset(etlb_, 0xff, sizeof(etlb_));
             }
             void set_tlb_page(address addr, std::uint8_t* ptr, prot perm) override {
@@ -506,6 +624,9 @@ namespace eka2l1::arm {
                     ee.execute_addr = r12l1::TLB_INVALID_ADDR;
                     ee.host_base = nullptr;
                 }
+                // Unconditionally invalidate JIT regions on this page across all ASIDs,
+                // even if flush_tlb() already cleared etlb_ or ASID changed.
+                jit_.invalidate_page(addr >> 12);
             }
             bool should_clear_old_memory_map() const override { return false; }
             std::uint32_t get_num_instruction_executed() override { return retired_; }
@@ -776,6 +897,18 @@ namespace eka2l1::arm {
                 cur += skipped;
                 remaining -= skipped;
                 return success;
+            };
+            auto should_handoff_arm = [&](const arm_op* target_cur, std::uint32_t target_pc, bool backward) -> bool {
+                if (!jit_.enabled() || remaining < 32u)
+                    return false;
+                if (target_cur && (target_cur->cond == 16 || target_cur->cond == 17))
+                    return false;
+                const auto s = jit_.lookup_l1(target_pc, false, asid_);
+                if (s == jit_runtime::REJECTED_SLOT)
+                    return false;
+                if (s != 0)
+                    return true;
+                return backward && jit_.bump_hot(target_pc, false);
             };
             while (remaining) {
                 const auto* decoded = cur;
@@ -1055,6 +1188,11 @@ namespace eka2l1::arm {
                     if (flags & (T | 0x200u))
                         return;
                     const auto target = regs[15];
+                    if (jit_.enabled() && remaining >= 32u) {
+                        const auto s = jit_.lookup_l1(target, false, asid_);
+                        if (s != 0 && s != jit_runtime::REJECTED_SLOT)
+                            return;
+                    }
                     if (target == next_pc && page_gen_ == gen) [[likely]] {
                         ++cur;
                         continue;
@@ -1271,10 +1409,15 @@ namespace eka2l1::arm {
                 EKALYNX_CASE(call_local)
                     regs[14] = base + pc_off(cur) + 4u;
                     [[fallthrough]];
-                EKALYNX_CASE(branch_local)
-                    cur = ops + op.value;
+                EKALYNX_CASE(branch_local) {
+                    const auto* target_cur = ops + op.value;
+                    const bool backward = target_cur <= cur;
+                    cur = target_cur;
                     --remaining;
+                    if (should_handoff_arm(cur, base + 4u * op.value, backward))
+                        goto done;
                     continue;
+                }
                 EKALYNX_CASE(call)
                     regs[14] = base + pc_off(cur) + 4u;
                     [[fallthrough]];
@@ -1614,8 +1757,12 @@ namespace eka2l1::arm {
                     --remaining;
                     if (passes(br.cond, flags)) {
                         if (br.code == arm_code::branch_local) {
-                            cur = ops + br.value;
+                            const auto* target_cur = ops + br.value;
+                            const bool backward = target_cur <= cur;
+                            cur = target_cur;
                             --remaining;
+                            if (should_handoff_arm(cur, base + 4u * br.value, backward))
+                                goto done;
                             continue;
                         }
                         jump_target = base + pc_off(cur) + 4u * br.value;
@@ -1626,6 +1773,16 @@ namespace eka2l1::arm {
                 --remaining;
                 continue;
             do_jump_arm: {
+                if (jit_.enabled() && remaining >= 32u) {
+                    const auto s = jit_.lookup_l1(jump_target, false, asid_);
+                    if ((s != 0 && s != jit_runtime::REJECTED_SLOT)
+                        || (s == 0 && jit_.bump_hot(jump_target, false))) {
+                        retired_ = budget - remaining + 1;
+                        state_.cpsr = flags;
+                        state_.set_pc(jump_target);
+                        return;
+                    }
+                }
                 const auto next_base = jump_target & ~4095u;
                 if (next_base == base) {
                     cur = ops + ((jump_target - base) >> 2);
@@ -1709,6 +1866,18 @@ namespace eka2l1::arm {
                 return true;
             };
             auto remaining = budget - retired_;
+            auto should_handoff_thumb = [&](std::uint32_t target_idx, std::uint32_t target_pc, bool backward) -> bool {
+                if (!jit_.enabled() || remaining < 32u)
+                    return false;
+                if (target_idx < 2048u && ops[target_idx].kind == thumb::code::lut_loop)
+                    return false;
+                const auto s = jit_.lookup_l1(target_pc, true, asid_);
+                if (s == jit_runtime::REJECTED_SLOT)
+                    return false;
+                if (s != 0)
+                    return true;
+                return backward && jit_.bump_hot(target_pc, true);
+            };
             while (index < 2048 && remaining) {
                 const auto op = ops[index];
                 using enum thumb::code;
@@ -1941,7 +2110,10 @@ namespace eka2l1::arm {
                             const auto next_idx = static_cast<std::int32_t>(index) + 2 + static_cast<std::int8_t>(branch.rhs);
                             --remaining;
                             if (static_cast<std::uint32_t>(next_idx) < 2048u) [[likely]] {
+                                const bool backward = static_cast<unsigned>(next_idx) <= index;
                                 index = static_cast<unsigned>(next_idx);
+                                if (should_handoff_thumb(index, base + 2u * index, backward))
+                                    goto done;
                                 continue;
                             }
                             jump_target = base + static_cast<std::uint32_t>(next_idx * 2);
@@ -1963,7 +2135,10 @@ namespace eka2l1::arm {
                             const auto next_idx = static_cast<std::int32_t>(index) + 2 + static_cast<std::int8_t>(branch.rhs);
                             --remaining;
                             if (static_cast<std::uint32_t>(next_idx) < 2048u) [[likely]] {
+                                const bool backward = static_cast<unsigned>(next_idx) <= index;
                                 index = static_cast<unsigned>(next_idx);
+                                if (should_handoff_thumb(index, base + 2u * index, backward))
+                                    goto done;
                                 continue;
                             }
                             jump_target = base + static_cast<std::uint32_t>(next_idx * 2);
@@ -2010,7 +2185,10 @@ namespace eka2l1::arm {
                             const auto next_idx = static_cast<std::int32_t>(index) + 2 + static_cast<std::int8_t>(branch.rhs);
                             --remaining;
                             if (static_cast<std::uint32_t>(next_idx) < 2048u) [[likely]] {
+                                const bool backward = static_cast<unsigned>(next_idx) <= index;
                                 index = static_cast<unsigned>(next_idx);
+                                if (should_handoff_thumb(index, base + 2u * index, backward))
+                                    goto done;
                                 continue;
                             }
                             jump_target = base + static_cast<std::uint32_t>(next_idx * 2);
@@ -2271,7 +2449,10 @@ namespace eka2l1::arm {
                         const auto next_idx = static_cast<std::int32_t>(index) + 2 + static_cast<std::int8_t>(rhs);
                         --remaining;
                         if (static_cast<std::uint32_t>(next_idx) < 2048u) [[likely]] {
+                            const bool backward = static_cast<unsigned>(next_idx) <= index;
                             index = static_cast<unsigned>(next_idx);
+                            if (should_handoff_thumb(index, base + 2u * index, backward))
+                                goto done;
                             continue;
                         }
                         jump_target = base + static_cast<std::uint32_t>(next_idx * 2);
@@ -2284,7 +2465,10 @@ namespace eka2l1::arm {
                         + (static_cast<std::int32_t>(((op.lhs << 8) | rhs) << 21) >> 21);
                     --remaining;
                     if (static_cast<std::uint32_t>(next_idx) < 2048u) [[likely]] {
+                        const bool backward = static_cast<unsigned>(next_idx) <= index;
                         index = static_cast<unsigned>(next_idx);
+                        if (should_handoff_thumb(index, base + 2u * index, backward))
+                            goto done;
                         continue;
                     }
                     jump_target = base + static_cast<std::uint32_t>(next_idx * 2);
@@ -2360,6 +2544,15 @@ namespace eka2l1::arm {
                 --remaining;
                 continue;
             do_jump_thumb: {
+                if (jit_.enabled() && remaining >= 32u) {
+                    const auto s = jit_.lookup_l1(jump_target, true, asid_);
+                    if ((s != 0 && s != jit_runtime::REJECTED_SLOT)
+                        || (s == 0 && jit_.bump_hot(jump_target, true))) {
+                        base = jump_target & ~4095u;
+                        index = (jump_target - base) >> 1;
+                        goto done;
+                    }
+                }
                 const auto next_base = jump_target & ~4095u;
                 if (next_base == base) {
                     index = (jump_target - base) >> 1;
@@ -2811,5 +3004,8 @@ namespace eka2l1::arm {
     }
     std::unique_ptr<core> make_ekalynx_interpreter(exclusive_monitor* monitor) {
         return std::make_unique<interpreter>(monitor);
+    }
+    std::unique_ptr<core> make_ekalynx_interpreter(exclusive_monitor* monitor, bool enable_jit, std::uint32_t hot_threshold) {
+        return std::make_unique<interpreter>(monitor, enable_jit, hot_threshold);
     }
 }

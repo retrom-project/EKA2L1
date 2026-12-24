@@ -555,6 +555,10 @@ namespace eka2l1 {
         cpu_->is_read_only = [this](const std::uint32_t addr) -> bool {
             return is_read_only_code(addr);
         };
+
+        cpu_->is_shared_rom = [this](const std::uint32_t addr) -> bool {
+            return rom_info_ && is_address_in_rom(addr);
+        };
     }
 
     eka2l1::ptr<kernel_global_data> kernel_system::get_global_user_data_pointer() {
