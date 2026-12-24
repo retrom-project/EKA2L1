@@ -611,7 +611,8 @@ namespace eka2l1::web {
                         host_path("/data/drives/z/"),
                         true,
                         nullptr,
-                        nullptr);
+                        nullptr,
+                        true);
                     remove_inbox_file_if_staged(cmd.arg1);
                     remove_inbox_file_if_staged(cmd.arg2);
                     if (err != device_installation_none && err != device_installation_already_exist) {
@@ -1097,6 +1098,10 @@ extern "C" {
         eka2l1::common::invalidate_folded_directory_indexes();
     }
 
+    EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_fs_write_seq() {
+        return eka2l1::get_vfs_write_seq();
+    }
+
     EMSCRIPTEN_KEEPALIVE int eka2l1_web_fs_write_file(
         const char *path, const std::uint8_t *data, std::size_t len, int open_flags, int mode) {
         if (!path || (len > 0 && !data)) {
@@ -1129,6 +1134,7 @@ extern "C" {
             return -errno;
         }
         eka2l1::common::invalidate_folded_directory_indexes();
+        eka2l1::notify_vfs_write();
         return 0;
     }
 

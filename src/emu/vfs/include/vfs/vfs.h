@@ -493,4 +493,7 @@ namespace eka2l1 {
 
         std::uint64_t write(const void *buf, const std::uint64_t write_size) override;
     };
+
+    std::uint32_t get_vfs_write_seq();
+    void notify_vfs_write();
 }

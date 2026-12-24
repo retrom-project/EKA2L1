@@ -36,7 +36,7 @@ namespace eka2l1 {
         bool should_install_requires_additional_rpkg(const host_path &path);
 
         device_installation_error install_rom(device_manager *dvc, const host_path &path, const host_path &rom_resident_path, const host_path &drives_z_resident_path, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb);
-        device_installation_error install_rpkg(device_manager *dvc, const host_path &path, const host_path &devices_rom_path, std::string &firmware_code, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb);
+        device_installation_error install_rpkg(device_manager *dvc, const host_path &path, const host_path &devices_rom_path, std::string &firmware_code, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb, const bool mount_in_place = false);
 
         /**
          * @brief Install a device from a raw ROM image, plus the RPKG that goes with it if one is needed.
@@ -51,6 +51,7 @@ namespace eka2l1 {
          */
         device_installation_error install_rom_with_optional_rpkg(device_manager *dvc, const host_path &rom_path,
             const host_path &rpkg_path, const host_path &rom_resident_path, const host_path &drives_z_resident_path,
-            const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb);
+            const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb,
+            const bool mount_rpkg_in_place = false);
     }
 }

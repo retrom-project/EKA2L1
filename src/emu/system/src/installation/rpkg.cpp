@@ -68,6 +68,43 @@ namespace eka2l1::loader {
         return true;
     }
 
+    static bool should_extract_rpkg_metadata_entry(const std::u16string &raw_path) {
+        if (raw_path.size() <= 3) {
+            return false;
+        }
+        std::string rel = common::ucs2_to_utf8(raw_path.substr(3));
+        for (char &c : rel) {
+            if (c == '\\') {
+                c = '/';
+            } else if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (rel.rfind("resource/versions/", 0) == 0 || rel.rfind("system/versions/", 0) == 0) {
+            return true;
+        }
+        if (rel == "resource/bootdata/languages.txt" || rel == "system/bootdata/languages.txt"
+            || rel == "resource/apps/productinfo.ini" || rel == "sys/bin/hal.dll" || rel == "system/libs/hal.dll") {
+            return true;
+        }
+        if (rel.rfind("system/install/series", 0) == 0 || rel.rfind("system/install/uiq", 0) == 0
+            || rel.rfind("system/install/dev", 0) == 0 || rel.rfind("system/install/sonyericsson", 0) == 0) {
+            return true;
+        }
+        return false;
+    }
+
+    static bool skip_rpkg_payload(FILE *f, const std::uint64_t data_size) {
+        if (data_size == 0) {
+            return true;
+        }
+#if EKA2L1_PLATFORM(WIN32)
+        return _fseeki64(f, static_cast<__int64>(data_size), SEEK_CUR) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(data_size), SEEK_CUR) == 0;
+#endif
+    }
+
     static bool extract_file(const host_path &devices_rom_path, FILE *parent, rpkg_entry &ent, const std::size_t total,
         std::unordered_set<host_path> &created_directories, progress_changed_callback progress_cb,
         cancel_requested_callback cancel_cb) {
@@ -205,7 +242,8 @@ namespace eka2l1::loader {
 
     device_installation_error install_rom_with_optional_rpkg(device_manager *dvcmngr, const host_path &rom_path,
         const host_path &rpkg_path, const host_path &rom_resident_path, const host_path &drives_z_resident_path,
-        const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb) {
+        const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb,
+        const bool mount_rpkg_in_place) {
         if (!common::exists(rom_path)) {
             return device_installation_not_exist;
         }
@@ -230,7 +268,7 @@ namespace eka2l1::loader {
 
         std::string firmware_code;
         const device_installation_error result = install_rpkg(dvcmngr, rpkg_path, drives_z_resident_path,
-            firmware_code, isolate_drives, wrapped_cb, cancel_cb);
+            firmware_code, isolate_drives, wrapped_cb, cancel_cb, mount_rpkg_in_place);
 
         if (result != device_installation_none) {
             return result;
@@ -241,7 +279,11 @@ namespace eka2l1::loader {
         const host_path rom_directory(add_path(rom_resident_path, common::lowercase_string(firmware_code) + "\\"));
         common::create_directories(rom_directory);
 
-        if (!common::copy_file(rom_path, eka2l1::host_path{add_path(rom_directory, "SYM.ROM")}, true)) {
+        const host_path rom_dest{ add_path(rom_directory, "SYM.ROM") };
+        const bool placed = mount_rpkg_in_place
+            ? common::move_file(rom_path, rom_dest)
+            : common::copy_file(rom_path, rom_dest, true);
+        if (!placed) {
             return device_installation_rom_fail_to_copy;
         }
 
@@ -253,7 +295,8 @@ namespace eka2l1::loader {
     }
 
     device_installation_error install_rpkg(device_manager *dvcmngr, const host_path &path, const host_path &devices_rom_path,
-        std::string &firmware_code_ret, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb) {
+        std::string &firmware_code_ret, const bool isolate_drives, progress_changed_callback progress_cb, cancel_requested_callback cancel_cb,
+        const bool mount_in_place) {
         FILE *f = common::open_c_file(path, "rb");
 
         if (!f) {
@@ -347,11 +390,18 @@ namespace eka2l1::loader {
                 break;
             }
 
-            LOG_INFO(SYSTEM, "Extracting: {}", common::ucs2_to_utf8(entry.path));
+            if (mount_in_place && !should_extract_rpkg_metadata_entry(entry.path)) {
+                if (!skip_rpkg_payload(f, entry.data_size)) {
+                    extraction_failed = true;
+                    break;
+                }
+            } else {
+                LOG_INFO(SYSTEM, "Extracting: {}", common::ucs2_to_utf8(entry.path));
 
-            if (!extract_file(devices_rom_path, f, entry, total_size, created_directories, progress_cb, cancel_cb)) {
-                extraction_failed = true;
-                break;
+                if (!extract_file(devices_rom_path, f, entry, total_size, created_directories, progress_cb, cancel_cb)) {
+                    extraction_failed = true;
+                    break;
+                }
             }
             ++extracted_entries;
 
@@ -411,6 +461,15 @@ namespace eka2l1::loader {
             common::delete_folder(eka2l1::host_path{add_path(devices_rom_path, firmcode_low + "\\")});
 
             return device_installation_general_failure;
+        }
+
+        if (mount_in_place) {
+            const host_path rpkg_dest{ add_path(devices_rom_path, firmcode_low + ".rpkg") };
+            if (!common::move_file(path, rpkg_dest)) {
+                LOG_ERROR(SYSTEM, "Failed to place in-place RPKG archive at {}", rpkg_dest);
+                common::delete_folder(eka2l1::host_path{add_path(devices_rom_path, firmcode_low + "\\")});
+                return device_installation_general_failure;
+            }
         }
 
         if (progress_cb) {

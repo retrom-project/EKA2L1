@@ -116,21 +116,36 @@ if (typeof FS !== "undefined") {
     if (!pathPtr) {
       throw new FS.ErrnoError(48);
     }
+    const MAX_CHUNK = 4 * 1024 * 1024;
+    const allocLen = Math.min(bytes.length, MAX_CHUNK);
     let dataPtr = 0;
     try {
       const pathBuf = new Uint8Array(wasmMemory.buffer, pathPtr, pathBytes.length + 1);
       pathBuf.set(pathBytes);
       pathBuf[pathBytes.length] = 0;
-      if (bytes.length > 0) {
-        dataPtr = _malloc(bytes.length);
+      if (allocLen > 0) {
+        dataPtr = _malloc(allocLen);
         if (!dataPtr) {
           throw new FS.ErrnoError(48);
         }
-        new Uint8Array(wasmMemory.buffer, dataPtr, bytes.length).set(bytes);
       }
-      const rc = _eka2l1_web_fs_write_file(pathPtr, dataPtr, bytes.length, openFlags, mode);
-      if (rc < 0) {
-        throw new FS.ErrnoError(-rc);
+      if (bytes.length === 0) {
+        const rc = _eka2l1_web_fs_write_file(pathPtr, 0, 0, openFlags, mode);
+        if (rc < 0) {
+          throw new FS.ErrnoError(-rc);
+        }
+      } else {
+        // Stream large payloads (e.g. 120MB RPKG / 70MB ROM) in 4MB chunks to
+        // avoid large transient heap allocations and memory.grow spikes.
+        const appendFlags = (openFlags & ~512) | 1024; // clear O_TRUNC, set O_APPEND
+        for (let offset = 0; offset < bytes.length; offset += MAX_CHUNK) {
+          const chunkLen = Math.min(MAX_CHUNK, bytes.length - offset);
+          new Uint8Array(wasmMemory.buffer, dataPtr, chunkLen).set(bytes.subarray(offset, offset + chunkLen));
+          const rc = _eka2l1_web_fs_write_file(pathPtr, dataPtr, chunkLen, offset === 0 ? openFlags : appendFlags, mode);
+          if (rc < 0) {
+            throw new FS.ErrnoError(-rc);
+          }
+        }
       }
     } finally {
       if (dataPtr) {
