@@ -71,6 +71,11 @@ namespace eka2l1::kernel {
     }
 
     void thread_scheduler::switch_context(kernel::thread *oldt, kernel::thread *newt) {
+        if (oldt && oldt == newt && oldt->state == thread_state::run && core_mmu
+            && crr_process == newt->owning_process()) {
+            return;
+        }
+
         if (oldt) {
             oldt->real_time_active_end();
             run_core->save_context(oldt->ctx);

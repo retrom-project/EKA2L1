@@ -281,7 +281,8 @@ namespace eka2l1 {
 
             create_time = timing->microseconds();
 
-            timeslice = kern->capped_cpu_hz() * USER_THREAD_TIMESLICE_IN_MILLISECS / 1000;
+            timeslice = static_cast<int>(
+                (static_cast<std::uint64_t>(kern->capped_cpu_hz()) * USER_THREAD_TIMESLICE_IN_MILLISECS) / 1000);
             time = timeslice;
 
             obj_type = object_type::thread;

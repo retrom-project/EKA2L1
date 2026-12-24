@@ -117,9 +117,11 @@ namespace eka2l1::web {
         std::mutex cmd_mutex;
         std::condition_variable cmd_cv;
         std::deque<queued_command> cmd_queue;
+        std::atomic<bool> has_pending_cmd{ false };
 
         std::mutex input_mutex;
         std::deque<queued_input> input_queue;
+        std::atomic<bool> has_pending_input{ false };
 
         std::mutex info_mutex;
         std::string gl_renderer;

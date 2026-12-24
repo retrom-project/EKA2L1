@@ -5,6 +5,7 @@
 #include <drivers/ui/input_dialog.h>
 #include <emscripten.h>
 
+#include <atomic>
 #include <deque>
 #include <mutex>
 
@@ -27,6 +28,7 @@ namespace eka2l1::web {
                 int button = -1;
             };
             std::deque<pending_reply> replies;
+            std::atomic<bool> has_pending_replies{ false };
         };
 
         dialog_state &dialogs() {
@@ -36,10 +38,15 @@ namespace eka2l1::web {
     }
 
     void process_dialog_replies() {
+        auto &st = dialogs();
+        if (!st.has_pending_replies.load(std::memory_order_acquire)) {
+            return;
+        }
         std::deque<dialog_state::pending_reply> batch;
         {
-            std::lock_guard<std::mutex> lock(dialogs().mutex);
-            batch.swap(dialogs().replies);
+            std::lock_guard<std::mutex> lock(st.mutex);
+            batch.swap(st.replies);
+            st.has_pending_replies.store(false, std::memory_order_relaxed);
         }
         for (const auto &reply : batch) {
             if (reply.is_yesno) {
@@ -138,12 +145,16 @@ namespace eka2l1::drivers::ui {
 
 extern "C" {
     EMSCRIPTEN_KEEPALIVE void eka2l1_web_dialog_reply_text(std::uint32_t id, const char *text) {
-        std::lock_guard<std::mutex> lock(eka2l1::web::dialogs().mutex);
-        eka2l1::web::dialogs().replies.push_back({ false, id, text ? text : "", 0 });
+        auto &st = eka2l1::web::dialogs();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.replies.push_back({ false, id, text ? text : "", 0 });
+        st.has_pending_replies.store(true, std::memory_order_release);
     }
 
     EMSCRIPTEN_KEEPALIVE void eka2l1_web_dialog_reply_button(std::uint32_t id, int button) {
-        std::lock_guard<std::mutex> lock(eka2l1::web::dialogs().mutex);
-        eka2l1::web::dialogs().replies.push_back({ true, id, {}, button });
+        auto &st = eka2l1::web::dialogs();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.replies.push_back({ true, id, {}, button });
+        st.has_pending_replies.store(true, std::memory_order_release);
     }
 }

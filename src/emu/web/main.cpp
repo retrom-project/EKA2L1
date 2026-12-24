@@ -29,9 +29,13 @@
 
 #include <emscripten.h>
 #include <emscripten/threading.h>
+#include <fcntl.h>
 #include <malloc.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -65,6 +69,12 @@ namespace eka2l1::web {
             return reinterpret_cast<applist_server *>(
                 kern->get_by_name<service::server>(
                     get_app_list_server_name_by_epocver(kern->get_epoc_version())));
+        }
+
+        void remove_inbox_file_if_staged(const std::string &path) {
+            if (path.rfind("/inbox/", 0) == 0) {
+                ::unlink(path.c_str());
+            }
         }
 
         void break_core_idling(session &st) {
@@ -496,10 +506,14 @@ namespace eka2l1::web {
         }
 
         void deliver_inputs(session &st) {
+            if (!st.has_pending_input.load(std::memory_order_acquire)) {
+                return;
+            }
             std::deque<queued_input> batch;
             {
                 std::lock_guard<std::mutex> lock(st.input_mutex);
                 batch.swap(st.input_queue);
+                st.has_pending_input.store(false, std::memory_order_relaxed);
             }
             if (!st.winserv || batch.empty()) {
                 return;
@@ -544,6 +558,8 @@ namespace eka2l1::web {
                         true,
                         nullptr,
                         nullptr);
+                    remove_inbox_file_if_staged(cmd.arg1);
+                    remove_inbox_file_if_staged(cmd.arg2);
                     if (err != device_installation_none && err != device_installation_already_exist) {
                         emit_command_result(cmd.id, false,
                             "{\"error\":\"ROM/RPKG install failed\",\"code\":" + std::to_string(static_cast<int>(err)) + "}");
@@ -566,6 +582,7 @@ namespace eka2l1::web {
                         true,
                         nullptr,
                         nullptr);
+                    remove_inbox_file_if_staged(cmd.arg1);
                     if (err != device_installation_none && err != device_installation_already_exist) {
                         emit_command_result(cmd.id, false,
                             "{\"error\":\"Firmware archive install failed\",\"code\":" + std::to_string(static_cast<int>(err)) + "}");
@@ -610,6 +627,7 @@ namespace eka2l1::web {
                     const drive_number drv = (cmd.num1 == 0) ? drive_c : drive_e;
                     const auto res = st.sys->get_packages()->install_package(
                         host_path(cmd.arg1), drv, nullptr, nullptr, true, false);
+                    remove_inbox_file_if_staged(cmd.arg1);
                     if (res != package::installation_result_success) {
                         emit_command_result(cmd.id, false,
                             "{\"error\":\"SIS installation failed\",\"code\":" + std::to_string(static_cast<int>(res)) + "}");
@@ -629,6 +647,7 @@ namespace eka2l1::web {
                         host_path(cmd.arg1),
                         [&found_name](std::string name) { found_name = std::move(name); },
                         nullptr);
+                    remove_inbox_file_if_staged(cmd.arg1);
                     if (res != ngage_game_card_install_success) {
                         emit_command_result(cmd.id, false,
                             "{\"error\":\"N-Gage card install failed\",\"code\":" + std::to_string(static_cast<int>(res)) + "}");
@@ -670,6 +689,8 @@ namespace eka2l1::web {
                         emit_command_result(cmd.id, false, "{\"error\":\"AppList server unavailable\"}");
                         return;
                     }
+                    // Host JS callers (e.g. native save restore) may have created files directly via FS.writeFile.
+                    common::invalidate_folded_directory_indexes();
                     applist->rescan_registries(st.sys->get_io_system());
 
                     std::uint32_t target_uid = cmd.num1;
@@ -810,21 +831,26 @@ namespace eka2l1::web {
 
             while (!st.stop.load(std::memory_order_acquire)) {
                 // Drain queued control commands between OS ticks.
-                while (!st.stop.load(std::memory_order_acquire)) {
-                    queued_command cmd;
-                    bool has_cmd = false;
-                    {
-                        std::lock_guard<std::mutex> lock(st.cmd_mutex);
-                        if (!st.cmd_queue.empty()) {
-                            cmd = std::move(st.cmd_queue.front());
-                            st.cmd_queue.pop_front();
-                            has_cmd = true;
+                if (st.has_pending_cmd.load(std::memory_order_acquire)) {
+                    while (!st.stop.load(std::memory_order_acquire)) {
+                        queued_command cmd;
+                        bool has_cmd = false;
+                        {
+                            std::lock_guard<std::mutex> lock(st.cmd_mutex);
+                            if (!st.cmd_queue.empty()) {
+                                cmd = std::move(st.cmd_queue.front());
+                                st.cmd_queue.pop_front();
+                                has_cmd = true;
+                            }
+                            if (st.cmd_queue.empty()) {
+                                st.has_pending_cmd.store(false, std::memory_order_relaxed);
+                            }
                         }
+                        if (!has_cmd) {
+                            break;
+                        }
+                        execute_command(st, cmd);
                     }
-                    if (!has_cmd) {
-                        break;
-                    }
-                    execute_command(st, cmd);
                 }
 
                 if (st.stop.load(std::memory_order_acquire)) {
@@ -883,7 +909,7 @@ namespace eka2l1::web {
                         static_cast<std::uint64_t>(std::max<std::int64_t>(0, cpu->get_num_instruction_executed())),
                         std::memory_order_relaxed);
                 }
-                if ((ticks & 0x3Fu) == 0) {
+                if ((ticks & 0x7u) == 0) {
                     if (auto *kern = st.sys->get_kernel_system()) {
                         std::uint64_t sum_us = 0;
                         const auto *crr = kern->crr_thread();
@@ -930,6 +956,7 @@ namespace eka2l1::web {
             {
                 std::lock_guard<std::mutex> lock(g_session->cmd_mutex);
                 g_session->cmd_queue.push_back(std::move(cmd));
+                g_session->has_pending_cmd.store(true, std::memory_order_release);
             }
             g_session->cmd_cv.notify_one();
             break_core_idling(*g_session);
@@ -996,6 +1023,102 @@ namespace eka2l1::web {
 extern "C" {
     EMSCRIPTEN_KEEPALIVE int eka2l1_web_abi_version() {
         return 1;
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_fs_write_file(const char *path, const std::uint8_t *data, std::size_t len) {
+        if (!path) {
+            return -EINVAL;
+        }
+        const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            return -errno;
+        }
+        std::size_t written = 0;
+        while (written < len) {
+            const ssize_t n = ::write(fd, data + written, len - written);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int err = errno;
+                ::close(fd);
+                return -err;
+            }
+            if (n == 0) {
+                ::close(fd);
+                return -EIO;
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        if (::close(fd) != 0) {
+            return -errno;
+        }
+        eka2l1::common::invalidate_folded_directory_indexes();
+        return 0;
+    }
+
+    EMSCRIPTEN_KEEPALIVE int eka2l1_web_fs_read_file(const char *path, std::uint8_t **out_buf, std::size_t *out_len) {
+        if (!path || !out_buf || !out_len) {
+            return -EINVAL;
+        }
+        *out_buf = nullptr;
+        *out_len = 0;
+        const int fd = ::open(path, O_RDONLY);
+        if (fd < 0) {
+            return -errno;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            const int err = errno;
+            ::close(fd);
+            return -err;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            ::close(fd);
+            return -EISDIR;
+        }
+        std::size_t cap = (st.st_size > 0) ? static_cast<std::size_t>(st.st_size) : 0;
+        std::uint8_t *buf = cap ? static_cast<std::uint8_t *>(std::malloc(cap)) : nullptr;
+        if (cap && !buf) {
+            ::close(fd);
+            return -ENOMEM;
+        }
+        std::size_t total = 0;
+        for (;;) {
+            if (total == cap) {
+                const std::size_t next_cap = cap ? (cap * 2) : 4096;
+                auto *grown = static_cast<std::uint8_t *>(std::realloc(buf, next_cap));
+                if (!grown) {
+                    std::free(buf);
+                    ::close(fd);
+                    return -ENOMEM;
+                }
+                buf = grown;
+                cap = next_cap;
+            }
+            const ssize_t n = ::read(fd, buf + total, cap - total);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int err = errno;
+                std::free(buf);
+                ::close(fd);
+                return -err;
+            }
+            if (n == 0) {
+                break;
+            }
+            total += static_cast<std::size_t>(n);
+        }
+        ::close(fd);
+        if (total == 0 && buf) {
+            std::free(buf);
+            buf = nullptr;
+        }
+        *out_buf = buf;
+        *out_len = total;
+        return 0;
     }
 
     EMSCRIPTEN_KEEPALIVE std::uint32_t eka2l1_web_frame_count() {
@@ -1143,6 +1266,7 @@ extern "C" {
             std::lock_guard<std::mutex> lock(st->input_mutex);
             if (st->input_queue.size() < 256) {
                 st->input_queue.push_back({ false, code, pressed ? 1 : 0, 0, 0 });
+                st->has_pending_input.store(true, std::memory_order_release);
             }
         }
         eka2l1::web::break_core_idling(*st);
@@ -1157,6 +1281,7 @@ extern "C" {
             std::lock_guard<std::mutex> lock(st->input_mutex);
             if (st->input_queue.size() < 256) {
                 st->input_queue.push_back({ true, pointer_id, action, x, y });
+                st->has_pending_input.store(true, std::memory_order_release);
             }
         }
         eka2l1::web::break_core_idling(*st);

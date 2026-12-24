@@ -97,9 +97,14 @@ target_link_options(eka2l1-web PRIVATE
     "-sINITIAL_MEMORY=134217728"
     "-sMAXIMUM_MEMORY=2147483648"
     "-sSTACK_SIZE=2097152"
+    "-sWASMFS"
     "-sFORCE_FILESYSTEM=1"
+    "--post-js" "${CMAKE_CURRENT_SOURCE_DIR}/wasmfs_compat.js"
     "-sEXIT_RUNTIME=0"
     "-sNO_EXIT_RUNTIME=1"
     "-sEXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]"
     "-sEXPORTED_RUNTIME_METHODS=[\"FS\",\"UTF8ToString\",\"stringToUTF8\",\"lengthBytesUTF8\",\"HEAP8\",\"HEAPU8\",\"HEAPF32\",\"ccall\",\"cwrap\"]"
     "--preload-file" "${EKA2L1_WEB_PRELOAD_DIR}@/")
+
+set_property(TARGET eka2l1-web APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/wasmfs_compat.js")
