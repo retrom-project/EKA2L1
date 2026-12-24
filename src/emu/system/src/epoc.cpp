@@ -286,8 +286,19 @@ namespace eka2l1 {
                     return dvc ? dvc->machine_uid : 0;
                 }
 
-                case hal_entry_manufacturer:
+                case hal_entry_manufacturer: {
+                    device *dvc = get_device_manager()->get_current();
+                    if (dvc) {
+                        const std::string manu = common::lowercase_string(dvc->manufacturer);
+                        if (manu.find("sony") != std::string::npos) {
+                            return preset::MANUFACTURER_SONY_ERICSSON_UID;
+                        }
+                        if (manu.find("samsung") != std::string::npos) {
+                            return preset::MANUFACTURER_SAMSUNG_UID;
+                        }
+                    }
                     return preset::MANUFACTURER_NOKIA_UID;
+                }
 
                 default:
                     break;
