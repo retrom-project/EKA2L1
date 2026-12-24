@@ -19,6 +19,7 @@
 #include <kernel/timing.h>
 #include <package/manager.h>
 #include <services/applist/applist.h>
+#include <services/window/common.h>
 #include <services/window/screen.h>
 #include <services/window/window.h>
 #include <system/devices.h>
@@ -535,14 +536,45 @@ namespace eka2l1::web {
             if (!st.winserv || batch.empty()) {
                 return;
             }
+            const int user_rot = st.user_rotation.load(std::memory_order_relaxed);
             for (const auto &in : batch) {
                 drivers::input_event ev{};
                 if (in.is_touch) {
+                    int tx = in.x;
+                    int ty = in.y;
+                    if (user_rot != 0) {
+                        if (auto *scr = st.winserv->get_current_focus_screen()) {
+                            std::lock_guard<std::mutex> slock(scr->screen_mutex);
+                            int pre_w = scr->current_mode().size.x;
+                            int pre_h = scr->current_mode().size.y;
+                            if (scr->ui_rotation % 180 != 0) {
+                                std::swap(pre_w, pre_h);
+                            }
+                            const int ox = tx;
+                            const int oy = ty;
+                            switch (user_rot) {
+                            case 90:
+                                tx = oy;
+                                ty = pre_h - ox - 1;
+                                break;
+                            case 180:
+                                tx = pre_w - ox - 1;
+                                ty = pre_h - oy - 1;
+                                break;
+                            case 270:
+                                tx = pre_w - oy - 1;
+                                ty = ox;
+                                break;
+                            default:
+                                break;
+                            }
+                        }
+                    }
                     ev.type_ = drivers::input_event_type::touch;
                     ev.mouse_.mouse_id = static_cast<std::uint32_t>(in.code_or_id);
                     ev.mouse_.button_ = drivers::mouse_button_left;
-                    ev.mouse_.pos_x_ = in.x;
-                    ev.mouse_.pos_y_ = in.y;
+                    ev.mouse_.pos_x_ = tx;
+                    ev.mouse_.pos_y_ = ty;
                     ev.mouse_.pos_z_ = (in.state_or_action == 2) ? 0 : 1;
                     ev.mouse_.raw_screen_pos_ = true;
                     switch (in.state_or_action) {
@@ -552,7 +584,12 @@ namespace eka2l1::web {
                     }
                 } else {
                     ev.type_ = drivers::input_event_type::key_raw;
-                    ev.key_.code_ = in.code_or_id;
+                    int key_code = in.code_or_id;
+                    if (user_rot != 0) {
+                        key_code = static_cast<int>(
+                            epoc::post_processing_scancode(static_cast<epoc::std_scan_code>(key_code), user_rot));
+                    }
+                    ev.key_.code_ = key_code;
                     ev.key_.state_ = in.state_or_action ? drivers::key_state::pressed : drivers::key_state::released;
                 }
                 st.winserv->queue_input_from_driver(ev);
