@@ -114,7 +114,9 @@ if (EKA2L1_WEB)
     endforeach()
     set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "Guest ARM disassembly" FORCE)
 
-    add_compile_options(-pthread -fwasm-exceptions)
+    add_compile_options(-pthread -fwasm-exceptions
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/eka2l1"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/eka2l1-build")
     add_link_options(-pthread -fwasm-exceptions)
     message(STATUS "Web (Emscripten) build: ekalynx/dyncom CPU, native patches enabled (no LuaJIT), WebGL2 OffscreenCanvas")
 endif()

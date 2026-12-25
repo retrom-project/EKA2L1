@@ -1,21 +1,73 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Stage 0 browser smoke & game runner using retrom-playwright-browser (GPU auto).
+// Browser smoke & game runner (works standalone with Playwright in CI or with PLAYWRIGHT_BROWSER_HELPER).
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
-
-import {
-  attachTelemetry,
-  captureTarget,
-  launchBrowser,
-} from "/home/sen/work/retrom-project/.codex/skills/retrom-playwright-browser/scripts/pw_browser.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
+
+async function loadBrowserHelpers() {
+  if (process.env.PLAYWRIGHT_BROWSER_HELPER) {
+    return import(pathToFileURL(path.resolve(process.env.PLAYWRIGHT_BROWSER_HELPER)).href);
+  }
+  const require = createRequire(import.meta.url);
+  const { chromium } = require("playwright");
+  return {
+    async launchBrowser({ gpu = "auto" } = {}) {
+      const args = [
+        "--no-sandbox",
+        "--autoplay-policy=no-user-gesture-required",
+        "--enable-unsafe-swiftshader",
+      ];
+      if (gpu === "swiftshader") {
+        args.push("--use-gl=angle", "--use-angle=swiftshader");
+      }
+      const browser = await chromium.launch({ headless: true, args });
+      return {
+        browser,
+        gpuMode: gpu,
+        hardwareAccelerated: gpu !== "swiftshader",
+        async close() {
+          await browser.close();
+        },
+      };
+    },
+    attachTelemetry(page) {
+      const pageErrors = [];
+      const consoleErrors = [];
+      const httpErrors = [];
+      page.on("pageerror", (err) => pageErrors.push(String(err)));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+      page.on("response", (res) => {
+        if (res.status() >= 400 && !res.url().includes("/favicon")) {
+          httpErrors.push(`${res.status()} ${res.url()}`);
+        }
+      });
+      return {
+        getSummary() {
+          return { pageErrors, consoleErrors, httpErrors };
+        },
+      };
+    },
+    async captureTarget(page, outputPath, { selector } = {}) {
+      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+      if (selector) {
+        await page.locator(selector).first().screenshot({ path: outputPath });
+      } else {
+        await page.screenshot({ path: outputPath });
+      }
+      return { path: outputPath };
+    },
+  };
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -94,6 +146,7 @@ async function main() {
     throw new Error(`Missing built WASM artifact: ${wasmPath}`);
   }
 
+  const { attachTelemetry, captureTarget, launchBrowser } = await loadBrowserHelpers();
   const server = await startServer(opts);
   const session = await launchBrowser({ gpu: opts.gpu });
   try {
