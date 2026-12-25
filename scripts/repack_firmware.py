@@ -148,6 +148,16 @@ def parse_rom_layout(rom_data: bytes) -> RomLayout:
         (0, 512),
         (rdl_off, min(len(rom_data), rdl_off + 4 + num_roots * 8)),
     ]
+    # Include the EKA2 ROM Exception Search Table (rom_header offset 188) in Tier 0:
+    # EUser binary-searches it on every Symbian TRAP/Leave unwind from ROM code.
+    if len(rom_data) >= 196:
+        (exc_tab_addr,) = struct.unpack_from("<I", rom_data, 188)
+        exc_off = exc_tab_addr - rom_base
+        if 512 <= exc_off and exc_off + 4 <= len(rom_data):
+            (exc_count,) = struct.unpack_from("<I", rom_data, exc_off)
+            if 0 < exc_count <= 262144:
+                exc_end = min(len(rom_data), exc_off + 4 + exc_count * 4)
+                dir_spans.append((exc_off, exc_end))
     files: Dict[str, RomFileSpan] = {}
     visited_dirs: set[int] = set()
 
@@ -551,38 +561,6 @@ def is_safe_prune_t2(rel_lower: str) -> bool:
     return False
 
 
-_CORE_SYMBIAN_BIN_PREFIXES = (
-    "akn", "avkon", "eik", "cone", "uiklaf", "bafl", "efsrv", "euser", "estor",
-    "fbs", "fnt", "gdi", "bitgdi", "ws32", "scdv", "apgrfx", "apparc", "apmime",
-    "centralrepository", "cenrep", "cdlengine", "skin", "featmgr", "commonengine",
-    "commonui", "sysutil", "charconv", "mmf", "mediaclient", "devsound", "audio",
-    "dsp", "mp3", "aac", "ogg", "midi", "libgles", "libegl", "egl", "gles",
-    "openvg", "libopenvg", "opengl", "touchfeedback", "peninput", "fep", "pti",
-    "hwrm", "remcon", "commdb", "commsdat", "esock", "insock", "etel", "c32",
-    "ecom", "ezlib", "libc", "libm", "libpthread", "libdl", "libz", "libstdcpp",
-    "stdcpp", "libcrypt", "libssl", "drm", "caf", "imageconversion", "icl",
-    "svg", "nvg", "m3g", "hal", "platformenv", "directorylocalizer",
-    "numbergrouping", "findutil", "sendui", "servicehandler", "aiw", "sensrv",
-    "lbs", "epos", "starter", "alf", "hitchcock", "huirenderer", "touch",
-    "aknlayout", "layout", "oommonitor", "s60",
-)
-
-_CORE_RESOURCE_PREFIXES = (
-    "resource/bootdata/",
-    "resource/plugins/",
-    "resource/charconv/",
-    "resource/errors/",
-    "resource/fep/",
-    "resource/starter",
-    "resource/avkon",
-    "resource/eik",
-    "resource/akn",
-    "resource/uiklaf",
-    "resource/common",
-    "resource/errorres",
-)
-
-
 _LOCALE_RSC_RE = re.compile(r"\.(?:rsc|r\d{2,3})$")
 
 _COLD_SYSTEM_DATA_PREFIXES = (
@@ -601,50 +579,73 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     if is_install_metadata_entry(p):
         return (0, 0, p)
 
-    # Tier 1: core Symbian server boot registries, stub SIS descriptors, applist
-    # localization resources, starter scripts, plugins, and framework resources/DLLs.
+    # Tier 1a: core Symbian server boot registries, Feature Registry (102744ca),
+    # ECom/CenRep/AppList/Skin registries, stub SIS descriptors, CDL descriptors,
+    # bootdata, UIKLAF, and window server wsini.ini.
     if p.startswith((
-        "private/10202be9/",
-        "private/10205054/",
         "private/10003a3f/",
         "private/10009d8f/",
-        "private/10003b20/",
         "private/10207114/",
+        "private/10202be9/",
+        "private/10205054/",
+        "private/102744ca/",
+        "private/10003b20/",
         "sys/hash/",
         "system/install/",
-    )) or p.startswith(_CORE_RESOURCE_PREFIXES):
+        "resource/bootdata/",
+        "resource/cdl/",
+        "resource/uiklaf/",
+    )) or p == "system/data/wsini.ini":
         return (1, 0, p)
 
-    # Keep applist localization resources (.rsc/.r01 first, then CJK locales) tightly packed
-    # in Tier 1, completely separated from megabytes of resource/apps/*.mif and *.mbm icons.
-    if p.startswith("resource/apps/") and _LOCALE_RSC_RE.search(p):
+    # Tier 1b: primary-locale (.rsc / .r01) Avkon & Eikon framework resources;
+    # keep non-primary locale duplicates out of the hot prefix.
+    if p.startswith(("resource/avkon", "resource/eik", "resource/akn")):
         if p.endswith((".rsc", ".r01")):
             return (1, 1, p)
-        if p.endswith((".r31", ".r96", ".r158", ".r159")):
+        return (4, 1, p)
+
+    # Tier 1c: primary-locale (.rsc / .r01) applist localization resources.
+    if p.startswith("resource/apps/") and _LOCALE_RSC_RE.search(p):
+        if p.endswith((".rsc", ".r01")):
             return (1, 2, p)
-        return (3, 2, p)
+        if p.endswith((".r31", ".r96", ".r158", ".r159")):
+            return (4, 2, p)
+        return (4, 3, p)
 
-    if p.startswith("system/data/"):
-        if p.startswith(_COLD_SYSTEM_DATA_PREFIXES) or p.endswith((".sis", ".sisx", ".jar")):
-            return (6, 0, p)
-        if len(entry.data) <= 32768:
-            return (1, 3, p)
-        return (5, 0, p)
-
-    if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
-        base = p.rsplit("/", 1)[-1]
-        if base.startswith(_CORE_SYMBIAN_BIN_PREFIXES):
-            return (1, 4, p)
-        return (4, 0, p)
+    # Tier 1d: core Avkon FEP binary & core Avkon UI bitmap/icon pack loaded on every boot.
+    if p in ("sys/bin/avkonfep.dll", "resource/apps/avkon2.mbm", "resource/apps/avkon2.mif"):
+        return (1, 3, p)
 
     # Tier 2: active fonts (smaller Latin TTFs first, larger CJK font immediately after).
     if p.startswith("resource/fonts/"):
         return (2, len(entry.data), p)
 
-    # Tier 3: skins first (loaded at boot), then remaining primary-locale resources,
-    # then non-primary app locales, then icon/bitmap packs (.mif/.mbm).
+    # Tier 3: active skins first, then applist launcher icons (*_aif.mif/mbm),
+    # then compact S60 system icon packs (<= 192 KiB raw).
     if p.startswith("resource/skins/"):
         return (3, 0, p)
+
+    if p.startswith("resource/apps/") and (p.endswith("_aif.mif") or p.endswith("_aif.mbm")):
+        return (3, 1, p)
+
+    if p.startswith("resource/apps/") and p.endswith((".mif", ".mbm")):
+        if len(entry.data) <= 196608:
+            return (3, 2, p)
+        return (4, 4, p)
+
+    # Tier 4: remaining framework resources, ECom plugin manifests, error/charconv tables,
+    # and secondary-locale resources.
+    if p.startswith((
+        "resource/plugins/",
+        "resource/charconv/",
+        "resource/errors/",
+        "resource/fep/",
+        "resource/starter",
+        "resource/common",
+        "resource/errorres",
+    )):
+        return (4, 0, p)
 
     if p.startswith("resource/") and not p.startswith((
         "resource/help/",
@@ -653,9 +654,9 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
         "resource/xhtml/",
     )):
         if p.endswith((".rsc", ".r01", ".r31", ".r96", ".r158", ".r159")):
-            return (3, 1, p)
+            return (4, 5, p)
         if p.endswith((".mbm", ".mif")):
-            return (3, 3, p)
+            return (4, 6, p)
 
     # Tier 6: cold OEM media, installers, help, Java midlets, browser/messaging assets pushed to the tail.
     if p.startswith((
@@ -668,8 +669,16 @@ def boot_locality_sort_key(entry: ArchiveEntry) -> Tuple[int, int, str]:
     )) or p.endswith((".mp4", ".3gp", ".aac", ".mp3", ".mid", ".wav", ".amr", ".swf", ".jpg", ".jpeg", ".png")):
         return (6, 0, p)
 
-    # Tier 5: remaining private/ and resource/ files.
-    return (5, 0, p)
+    if p.startswith("system/data/"):
+        if p.startswith(_COLD_SYSTEM_DATA_PREFIXES) or p.endswith((".sis", ".sisx", ".jar")):
+            return (6, 0, p)
+        return (5, 1, p)
+
+    # Tier 5: remaining ROFS sys/bin DLLs, private/, and resource/ files.
+    if p.startswith(("sys/bin/", "system/libs/", "system/programs/")):
+        return (5, 0, p)
+
+    return (5, 2, p)
 
 
 def symbian_checked_uid_extra(data: bytes) -> bytes:
@@ -706,26 +715,67 @@ def _deflate_size(data: bytes, level: int) -> int:
     return len(_deflate_raw(data, level))
 
 
+_ROM_CDL_HEX_DLL_RE = re.compile(r"^[0-9a-f]{8}\.dll$")
+
+_ROM_TIER1_EXACT_BINS = frozenset({
+    # Core Symbian base / kernel-side helpers / domain & logging services
+    "ekdata.dll", "ektran.dll", "erofs.fsy", "efile.exe", "estart.exe", "ewsrv.exe",
+    "apsexe.exe", "d_exc.exe", "initialiselocale.exe", "cdlserver.exe",
+    "domainsrv.exe", "domaincli.dll", "domainpolicy.dll",
+    "flogger.dll", "flogsvr.exe", "liblogger.dll",
+    "bsul.dll", "bsulinifile.dll", "cinidata.dll",
+    "featreg.dll", "featdiscovery.dll",
+    # Core UI, graphics, text, animation, and view architecture libraries
+    "egul.dll", "gfxtrans.dll", "gfxtransadapter.dll", "animation.dll",
+    "bmpanim.dll", "bmpansrv.dll", "fontprovider.dll", "fontutils.dll",
+    "linebreak.dll", "palette.dll", "lookuptable.dll",
+    "grid.dll", "clock.dll", "clocka.dll", "print.dll", "prev.dll",
+    "viewcli.dll", "viewsrv.dll", "baksrv.dll", "baksrvs.exe",
+    "postingsurfacefactory.dll", "accel2d.dll", "wsgraphicdrawer.dll",
+    "tfxserverclient.dll", "transitionserver.dll",
+    "svgengine.dll", "svgcodec.dll", "imageconversion.dll", "fepbase.dll",
+    # Image Conversion Library (ICL) bitmap/sprite codecs
+    "pngcodec.dll", "gifcodec.dll", "mbmcodec.dll", "bmpcodec.dll", "tiffcodec.dll",
+    "wmfcodec.dll", "icocodec.dll", "otacodec.dll", "wbmpcodec.dll", "jp2kcodec.dll",
+    "jpegopticldecplugin.dll", "gifscaler.dll", "imagetransformresolver.dll",
+    "exifutility.dll", "mngimagedisplay.dll",
+    # Multimedia, OpenC POSIX backend, TLS/HTTP, and S60 platform helpers
+    "mmfcontrollerframework.dll", "mmfstandardcustomcommands.dll",
+    "drmaudioplayutility.dll", "c32.dll", "commdb.dll", "commsdat.dll",
+    "etel.dll", "etelmm.dll", "etel3rdparty.dll",
+    "backend.dll", "ssl.dll", "x509.dll", "x500.dll", "pkixcert.dll", "wtlscert.dll",
+    "crypto.dll", "securesocket.dll", "http.dll", "inetprotutil.dll",
+    "swtlstokentypeplugin.dll", "transporthandler.dll", "netmeta.dll", "subconparams.dll",
+    "shimnotifiercli.dll", "shimnotifiersvr.exe",
+    "ecam.dll", "ode.dll", "ganes.dll", "libvgi.dll", "stmgesturefw.dll",
+})
+
 _ROM_TIER1_BOOT_BIN_PREFIXES = (
-    # Core Symbian EKA2 kernel / base / libc / runtime libraries
-    "euser", "ekern", "efsrv", "e32", "estor", "bafl", "hal", "sysutil",
+    # Core Symbian EKA2 base / libc / runtime libraries (ekern.exe is HLE'd -> Tier 2)
+    "euser", "efsrv", "e32", "estor", "bafl", "hal", "sysutil",
     "featmgr", "centralrepository", "cenrep", "ecom", "ezlib", "charconv",
-    "f32", "eloc", "edisp", "exstart", "drtaeabi", "scppnwdl", "dfpaeabi",
+    "f32", "edisp", "exstart", "drtaeabi", "scppnwdl", "dfpaeabi",
     "dfprvct", "drtrvct", "usrt", "estlib", "econs", "etul", "edll", "eexe",
-    "libc", "libm", "libpthread", "libdl", "libz", "libstdcpp", "stdcpp",
-    "libcrypt", "libssl", "libcrt0",
+    "libc", "libm", "libpthread", "libdl", "libz.", "libstdcpp", "stdcpp", "libcrt0",
     # Core windowing, graphics, fonts, skins, UI framework
     "fbs", "fnt", "freetype", "gdi", "bitgdi", "scdv", "ws32", "wserv",
-    "apgrfx", "apparc", "apmime", "apfile", "apserv", "aplist",
+    "apgrfx", "apparc", "apmime", "apfile", "aplist",
     "cone", "eik", "avkon", "akn", "uiklaf", "uikon", "cdlengine",
-    "skin", "commonengine", "commonui", "oommonitor", "goommonitor",
-    "alf", "hitchcock", "huirenderer", "touch", "peninput", "fep", "pti",
+    "skin", "commonengine", "oommonitor", "goommonitor",
+    "alf", "hitchcock", "huirenderer", "touch", "tactile",
     "platformenv", "directorylocalizer", "numbergrouping", "starter", "s60",
-    # Graphics & media APIs used by Symbian games
-    "libgles", "libegl", "egl", "gles", "openvg", "libopenvg", "opengl", "m3g",
-    "mmf", "mediaclient", "devsound", "audio", "dsp", "imageconversion", "icl",
-    "svg", "nvg", "hwrm", "remcon", "sensrv", "esock", "insock", "commdb",
-    "commsdat", "etel", "c32",
+    # Graphics, audio policy, vibration/backlight, and input APIs used by Symbian games
+    "libgles", "libegl", "egl", "gles", "openvg", "libopenvg", "opengl",
+    "mediaclient", "devsound", "icl", "nvg", "esock", "insock", "sensrv",
+    "hwrm", "remcon", "audiopolicy", "audiooutput", "audioinput",
+)
+
+# Large optional/HLE-bypassed servers & codecs demoted from Tier 1 to Tier 2 so
+# they do not pad the boot-hot prefix while remaining immediately after Tier 1.
+_ROM_TIER2_WARM_BIN_PREFIXES = (
+    "ekern", "libcrypto", "libssl", "aknoldstylenotif", "eiksrvui",
+    "devsoundeffect", "mmfdevsound", "mmfserver",
+    "hwrmserver", "hwrmfmtx", "remconserver", "audiopolicyserver",
 )
 
 _ROM_COLD_OEM_BIN_PREFIXES = (
@@ -743,17 +793,24 @@ _ROM_COLD_OEM_BIN_PREFIXES = (
 )
 
 
-def rom_entry_locality_tier(rel_lower: str) -> int:
-    """Classify a SYM.ROM entry into a generic Symbian OS locality tier (1=hot, 2=warm, 3=cold)."""
+def rom_entry_locality_tier(rel_lower: str, size: int = 0) -> int:
+    """Classify a SYM.ROM entry into a generic Symbian OS locality tier (1=hot, 2=warm/CDL, 3=other, 4=cold)."""
     if not rel_lower.startswith(("sys/bin/", "system/libs/", "system/programs/")):
         # Non-binary ROM files (charconv, private registries, sys/data) are tiny and boot-hot.
         return 1
     base = rel_lower.rsplit("/", 1)[-1]
+    if base in _ROM_TIER1_EXACT_BINS:
+        return 1
+    if _ROM_CDL_HEX_DLL_RE.match(base):
+        # Compact CDL/layout/skin DLLs go in Tier 1; multi-resolution megabyte CDL tables go in Tier 2.
+        return 1 if size <= 262144 else 2
+    if base.startswith(_ROM_TIER2_WARM_BIN_PREFIXES):
+        return 2
     if base.startswith(_ROM_TIER1_BOOT_BIN_PREFIXES):
         return 1
     if base.startswith(_ROM_COLD_OEM_BIN_PREFIXES):
-        return 3
-    return 2
+        return 4
+    return 3
 
 
 def build_rom_entry_meta_table(layout: RomLayout, level: int = 6) -> Tuple[bytes, int, int]:
@@ -807,8 +864,8 @@ def encode_seekable_rom(
     raw_size = len(rom_data)
     chunk_count = (raw_size + chunk_size - 1) // chunk_size
 
-    # Assign each chunk its hottest overlapping tier (0=header/dir tree, 1=core OS, 2=other, 3=cold OEM).
-    chunk_tiers = [3] * chunk_count
+    # Assign each chunk its hottest overlapping tier (0=header/dirs/exctab, 1=hot OS, 2=warm/CDL, 3=other, 4=cold OEM).
+    chunk_tiers = [4] * chunk_count
     chunk_tiers[0] = 0
     for start, end in layout.dir_spans:
         if end <= start:
@@ -821,7 +878,7 @@ def encode_seekable_rom(
     for span in layout.files.values():
         if span.size == 0:
             continue
-        tier = rom_entry_locality_tier(span.rel_lower)
+        tier = rom_entry_locality_tier(span.rel_lower, span.size)
         c0 = max(0, span.offset // chunk_size)
         c1 = min(chunk_count - 1, (span.offset + span.size - 1) // chunk_size)
         for ci in range(c0, c1 + 1):

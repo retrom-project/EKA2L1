@@ -596,6 +596,10 @@ async function initCore() {
       const ptr = mod._eka2l1_web_get_stats_json();
       return JSON.parse(mod.UTF8ToString(ptr));
     },
+    getFirmwareTrace: () => {
+      const ptr = mod._eka2l1_web_get_firmware_trace_json();
+      return JSON.parse(mod.UTF8ToString(ptr));
+    },
     installArchiveUrl: async (url, name = "firmware.zip") => {
       const p = await fetchToMemfs(url, name);
       const data = await sendCommand(() => mod.ccall("eka2l1_web_install_archive", "number", ["string"], [p]), "install archive");

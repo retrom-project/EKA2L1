@@ -360,6 +360,74 @@ class RepackFirmwareTest(unittest.TestCase):
             )
             self.assertEqual(stats2["droppedRomDuplicates"], 1)
 
+    def test_trace_refined_generic_locality_tiers(self) -> None:
+        # Plan B ROFS locality invariants: boot registries (including featreg 102744ca,
+        # resource/cdl, system/data/wsini.ini), primary .r01, avkonfep/avkon2, fonts,
+        # skins, *_aif.mif, compact .mif pack ahead of cold non-primary locales,
+        # unused system/data, unused ROFS sys/bin, and cold media.
+        entries = [
+            rf.ArchiveEntry("data/videos/intro.mp4", "data/videos/intro.mp4", b"v" * 2048),
+            rf.ArchiveEntry("system/data/random_cold.dat", "system/data/random_cold.dat", b"d" * 2048),
+            rf.ArchiveEntry("sys/bin/unused_rofs_codec.dll", "sys/bin/unused_rofs_codec.dll", b"b" * 2048),
+            rf.ArchiveEntry("resource/apps/huge_gallery.mif", "resource/apps/huge_gallery.mif", b"m" * 300000),
+            rf.ArchiveEntry("resource/avkon.r93", "resource/avkon.r93", b"r" * 1024),
+            rf.ArchiveEntry("resource/apps/menu.mif", "resource/apps/menu.mif", b"i" * 20000),
+            rf.ArchiveEntry("resource/apps/calendar_aif.mif", "resource/apps/calendar_aif.mif", b"a" * 2000),
+            rf.ArchiveEntry("resource/skins/101f84b9/series60skin.mif", "resource/skins/101f84b9/series60skin.mif", b"s" * 40000),
+            rf.ArchiveEntry("resource/fonts/S60SNR.ttf", "resource/fonts/s60snr.ttf", b"f" * 50000),
+            rf.ArchiveEntry("resource/apps/avkon2.mif", "resource/apps/avkon2.mif", b"k" * 10000),
+            rf.ArchiveEntry("sys/bin/avkonfep.dll", "sys/bin/avkonfep.dll", b"p" * 10000),
+            rf.ArchiveEntry("resource/avkon.r01", "resource/avkon.r01", b"e" * 1024),
+            rf.ArchiveEntry("system/data/wsini.ini", "system/data/wsini.ini", b"w" * 512),
+            rf.ArchiveEntry("resource/cdl/10281fc6_cdl_detail.rsc", "resource/cdl/10281fc6_cdl_detail.rsc", b"c" * 64),
+            rf.ArchiveEntry("private/102744ca/featreg.cfg", "private/102744ca/featreg.cfg", b"g" * 32),
+            rf.ArchiveEntry("resource/versions/sw.txt", "resource/versions/sw.txt", b"sw"),
+        ]
+        ordered = [e.rel_lower for e in sorted(entries, key=rf.boot_locality_sort_key)]
+        self.assertLess(ordered.index("resource/versions/sw.txt"), ordered.index("private/102744ca/featreg.cfg"))
+        self.assertLess(ordered.index("private/102744ca/featreg.cfg"), ordered.index("resource/avkon.r01"))
+        self.assertLess(ordered.index("resource/cdl/10281fc6_cdl_detail.rsc"), ordered.index("resource/avkon.r01"))
+        self.assertLess(ordered.index("system/data/wsini.ini"), ordered.index("resource/avkon.r01"))
+        self.assertLess(ordered.index("resource/avkon.r01"), ordered.index("sys/bin/avkonfep.dll"))
+        self.assertLess(ordered.index("resource/apps/avkon2.mif"), ordered.index("resource/fonts/s60snr.ttf"))
+        self.assertLess(ordered.index("resource/fonts/s60snr.ttf"), ordered.index("resource/skins/101f84b9/series60skin.mif"))
+        self.assertLess(ordered.index("resource/skins/101f84b9/series60skin.mif"), ordered.index("resource/apps/calendar_aif.mif"))
+        self.assertLess(ordered.index("resource/apps/calendar_aif.mif"), ordered.index("resource/apps/menu.mif"))
+        self.assertLess(ordered.index("resource/apps/menu.mif"), ordered.index("resource/avkon.r93"))
+        self.assertLess(ordered.index("resource/avkon.r93"), ordered.index("resource/apps/huge_gallery.mif"))
+        self.assertLess(ordered.index("resource/apps/huge_gallery.mif"), ordered.index("sys/bin/unused_rofs_codec.dll"))
+        self.assertLess(ordered.index("sys/bin/unused_rofs_codec.dll"), ordered.index("system/data/random_cold.dat"))
+        self.assertLess(ordered.index("system/data/random_cold.dat"), ordered.index("data/videos/intro.mp4"))
+
+        # Plan A ROM locality invariants + rom_exception_search_tab in Tier 0.
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/egul.dll", 20000), 1)
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/svgengine.dll", 500000), 1)
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/101fe2aa.dll", 120000), 1)
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/10281fc6.dll", 700000), 2)
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/ekern.exe", 220000), 2)
+        self.assertEqual(rf.rom_entry_locality_tier("sys/bin/cameraapp.exe", 80000), 4)
+
+        # Verify rom_exception_search_tab chunk is pulled into Tier 0 even if not inside layout.files.
+        rom_bytes = bytearray(build_synthetic_rom({
+            "sys/bin/cameraapp.exe": b"COLD_CAM___" * 4000,
+            "sys/bin/euser.dll": b"EUSER_CODE_" * 2000,
+        }))
+        # Append an exception search table at the tail and wire rom_header offset 188 -> exc_tab_addr.
+        while len(rom_bytes) < 65536:
+            rom_bytes.append(0xAA)
+        exc_off = len(rom_bytes)
+        rom_bytes.extend(struct.pack("<IIIII", 4, 0x80001000, 0x80002000, 0x80003000, 0x80004000))
+        struct.pack_into("<I", rom_bytes, 188, 0x80000000 + exc_off)
+        seekable, _ = rf.encode_seekable_rom(bytes(rom_bytes), chunk_size=16384, level=6)
+        exc_chunk = exc_off // 16384
+        idx_off = struct.unpack_from("<I", seekable, 40)[0]
+        exc_data_off = struct.unpack_from("<QII", seekable, idx_off + exc_chunk * 16)[0]
+        layout = rf.parse_rom_layout(bytes(rom_bytes))
+        euser_span = layout.files["sys/bin/euser.dll"]
+        euser_chunk = (euser_span.offset + euser_span.size // 2) // 16384
+        euser_data_off = struct.unpack_from("<QII", seekable, idx_off + euser_chunk * 16)[0]
+        self.assertLess(exc_data_off, euser_data_off)
+
 
 if __name__ == "__main__":
     unittest.main()
