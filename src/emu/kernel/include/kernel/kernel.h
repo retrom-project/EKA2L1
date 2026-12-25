@@ -332,7 +332,7 @@ namespace eka2l1 {
         std::unique_ptr<kernel::thread_scheduler> thr_sch_;
 
         ntimer *timing_;
-        memory_system *mem_;
+        memory_system *mem_{ nullptr };
         io_system *io_;
         system *sys_;
         config::state *conf_;

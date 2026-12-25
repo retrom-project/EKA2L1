@@ -75,6 +75,7 @@ namespace eka2l1 {
         , lib_mngr_(nullptr)
         , thr_sch_(nullptr)
         , timing_(timing)
+        , mem_(nullptr)
         , io_(io_sys)
         , sys_(esys)
         , conf_(old_conf)
