@@ -105,7 +105,13 @@ namespace eka2l1::loader {
 
     bool should_install_requires_additional_rpkg(const host_path &path) {
         std::optional<rom> rom_parse;
-        if (is_gzip_file(path)) {
+        if (is_seekable_rom_file(path)) {
+            auto pager = paged_rom::open(path);
+            if (!pager) {
+                return false;
+            }
+            rom_parse = load_rom_from_pager(pager.get());
+        } else if (is_gzip_file(path)) {
             void *buf = nullptr;
             std::size_t sz = 0;
             std::size_t cap = 0;
@@ -237,7 +243,13 @@ namespace eka2l1::loader {
         }
 
         bool err = false;
-        if (is_gzip_file(path)) {
+        if (is_seekable_rom_file(path)) {
+            auto pager = paged_rom::open(path);
+            if (pager) {
+                paged_rom_stream rom_stream(pager.get());
+                err = loader::dump_rom_files(reinterpret_cast<common::ro_stream *>(&rom_stream), temp_z_path, wrapped_cb_1, cancel_cb);
+            }
+        } else if (is_gzip_file(path)) {
             void *rom_buf = nullptr;
             std::size_t rom_sz = 0;
             std::size_t rom_cap = 0;

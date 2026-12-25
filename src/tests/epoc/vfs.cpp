@@ -7,7 +7,9 @@
 #include <common/path.h>
 #include <common/types.h>
 #include <common/virtualmem.h>
+#include <config/config.h>
 #include <loader/rom.h>
+#include <mem/mem.h>
 #include <services/fs/std.h>
 #include <vfs/rpkg_archive.h>
 #include <vfs/vfs.h>
@@ -773,6 +775,380 @@ TEST_CASE("rom_loader_transparent_gzip_and_path_pointer", "vfs") {
         REQUIRE(cap == big_payload.size()); // Exact ISIZE allocation — zero 2x doubling!
         REQUIRE(std::memcmp(buf, big_payload.data(), sz) == 0);
         eka2l1::common::unmap_memory(buf, cap);
+    }
+
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+}
+
+namespace {
+    std::vector<std::uint8_t> deflate_raw_bytes(const std::uint8_t *src, const std::size_t len) {
+        std::vector<std::uint8_t> out(compressBound(static_cast<uLong>(len)) + 32);
+        z_stream zs{};
+        REQUIRE(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+        zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(src));
+        zs.avail_in = static_cast<uInt>(len);
+        zs.next_out = out.data();
+        zs.avail_out = static_cast<uInt>(out.size());
+        REQUIRE(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+        out.resize(static_cast<std::size_t>(zs.total_out));
+        deflateEnd(&zs);
+        return out;
+    }
+
+    std::vector<std::uint8_t> build_seekable_rom_container(
+        const std::vector<std::uint8_t> &raw_rom,
+        const std::uint32_t chunk_size,
+        const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>> &meta_records) {
+        auto append_u32 = [](std::vector<std::uint8_t> &buf, const std::uint32_t v) {
+            buf.push_back(static_cast<std::uint8_t>(v & 0xFF));
+            buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+            buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+            buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+        };
+        auto append_u64 = [&](std::vector<std::uint8_t> &buf, const std::uint64_t v) {
+            append_u32(buf, static_cast<std::uint32_t>(v & 0xFFFFFFFFULL));
+            append_u32(buf, static_cast<std::uint32_t>(v >> 32));
+        };
+
+        std::uint32_t rom_base = 0;
+        std::uint32_t rom_size = 0;
+        std::memcpy(&rom_base, raw_rom.data() + 140, 4);
+        std::memcpy(&rom_size, raw_rom.data() + 144, 4);
+
+        const std::uint32_t chunk_count = static_cast<std::uint32_t>((raw_rom.size() + chunk_size - 1) / chunk_size);
+        const std::uint32_t index_offset = 64;
+        const std::uint32_t index_bytes = chunk_count * 16;
+
+        std::vector<std::uint8_t> meta_raw;
+        append_u32(meta_raw, static_cast<std::uint32_t>(meta_records.size()));
+        for (const auto &r : meta_records) {
+            append_u32(meta_raw, std::get<0>(r));
+            append_u32(meta_raw, std::get<1>(r));
+            append_u32(meta_raw, std::get<2>(r));
+            append_u32(meta_raw, std::get<3>(r));
+            append_u32(meta_raw, std::get<4>(r));
+            append_u32(meta_raw, std::get<5>(r));
+        }
+        const auto meta_comp = deflate_raw_bytes(meta_raw.data(), meta_raw.size());
+        const std::uint32_t meta_offset = index_offset + index_bytes;
+        std::uint64_t cur_off = static_cast<std::uint64_t>(meta_offset) + meta_comp.size();
+
+        std::vector<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t>> idx(chunk_count);
+        std::vector<std::uint8_t> payloads;
+
+        // Pack chunk 0 first, then remaining chunks in reverse order to test non-sequential physical layout.
+        std::vector<std::uint32_t> order;
+        order.push_back(0);
+        for (std::uint32_t ci = chunk_count; ci-- > 1;) {
+            order.push_back(ci);
+        }
+
+        for (const std::uint32_t ci : order) {
+            const std::size_t off = static_cast<std::size_t>(ci) * chunk_size;
+            const std::size_t len = std::min<std::size_t>(chunk_size, raw_rom.size() - off);
+            const std::uint8_t *p = raw_rom.data() + off;
+
+            bool all_zero = true;
+            bool all_ff = true;
+            for (std::size_t j = 0; j < len; ++j) {
+                if (p[j] != 0) all_zero = false;
+                if (p[j] != 0xFF) all_ff = false;
+            }
+            if (all_zero) {
+                idx[ci] = { 0, 0, 2 };
+            } else if (all_ff) {
+                idx[ci] = { 0, 0, 3 };
+            } else {
+                const auto comp = deflate_raw_bytes(p, len);
+                if (comp.size() < len) {
+                    idx[ci] = { cur_off, static_cast<std::uint32_t>(comp.size()), 1 };
+                    payloads.insert(payloads.end(), comp.begin(), comp.end());
+                    cur_off += comp.size();
+                } else {
+                    idx[ci] = { cur_off, static_cast<std::uint32_t>(len), 0 };
+                    payloads.insert(payloads.end(), p, p + len);
+                    cur_off += len;
+                }
+            }
+        }
+
+        const std::uint32_t crc = static_cast<std::uint32_t>(
+            ::crc32(0L, raw_rom.data(), static_cast<uInt>(raw_rom.size())));
+
+        std::vector<std::uint8_t> out;
+        out.insert(out.end(), eka2l1::loader::SEEKABLE_ROM_MAGIC, eka2l1::loader::SEEKABLE_ROM_MAGIC + 8);
+        append_u32(out, eka2l1::loader::SEEKABLE_ROM_VERSION);
+        append_u32(out, 0);
+        append_u32(out, chunk_size);
+        append_u32(out, chunk_count);
+        append_u64(out, raw_rom.size());
+        append_u32(out, rom_base);
+        append_u32(out, rom_size);
+        append_u32(out, index_offset);
+        append_u32(out, meta_offset);
+        append_u32(out, static_cast<std::uint32_t>(meta_comp.size()));
+        append_u32(out, static_cast<std::uint32_t>(meta_raw.size()));
+        append_u32(out, crc);
+        append_u32(out, 0);
+        REQUIRE(out.size() == 64);
+
+        for (std::uint32_t ci = 0; ci < chunk_count; ++ci) {
+            append_u64(out, std::get<0>(idx[ci]));
+            append_u32(out, std::get<1>(idx[ci]));
+            append_u32(out, std::get<2>(idx[ci]));
+        }
+        out.insert(out.end(), meta_comp.begin(), meta_comp.end());
+        out.insert(out.end(), payloads.begin(), payloads.end());
+        return out;
+    }
+}
+
+TEST_CASE("seekable_rom_demand_paging_and_cached_metadata", "vfs") {
+    const std::string root = "vfs_seekable_rom_test";
+    eka2l1::common::delete_folder(eka2l1::host_path{root});
+    eka2l1::common::create_directories(eka2l1::host_path{root});
+
+    std::vector<std::uint8_t> hot_span(10000);
+    for (std::size_t i = 0; i < hot_span.size(); ++i) {
+        hot_span[i] = static_cast<std::uint8_t>((i * 7 + 13) & 0xFF);
+    }
+    std::vector<std::uint8_t> zero_pad(9000, 0x00);
+    std::vector<std::uint8_t> ff_pad(9000, 0xFF);
+    std::vector<std::uint8_t> store_blob(9000);
+    std::uint32_t rng = 0xCAFEBABEU;
+    for (auto &b : store_blob) {
+        rng = rng * 1664525U + 1013904223U;
+        b = static_cast<std::uint8_t>(rng >> 24);
+    }
+    std::vector<std::uint8_t> cold_dll(9000, 0x5A);
+    const std::uint32_t uids[3] = { 0x10000079U, 0x1000008DU, 0x20007777U };
+    const std::uint32_t crc = eka2l1::crypt::calculate_checked_uid_checksum(uids);
+    const std::uint32_t e32_flags = 2U << 24;
+    const std::uint32_t e32_sid = 0x20008888U;
+    std::memcpy(cold_dll.data() + 0, &uids[0], 4);
+    std::memcpy(cold_dll.data() + 4, &uids[1], 4);
+    std::memcpy(cold_dll.data() + 8, &uids[2], 4);
+    std::memcpy(cold_dll.data() + 12, &crc, 4);
+    std::memcpy(cold_dll.data() + 16, "EPOC", 4);
+    std::memcpy(cold_dll.data() + 44, &e32_flags, 4);
+    std::memcpy(cold_dll.data() + 128, &e32_sid, 4);
+
+    const auto raw_rom = build_synthetic_rom_image({
+        { "sys/bin/cold_oem.dll", cold_dll },
+        { "sys/bin/ff_pad.bin", ff_pad },
+        { "sys/bin/hot_span.bin", hot_span },
+        { "sys/bin/store_blob.bin", store_blob },
+        { "sys/bin/zero_pad.bin", zero_pad },
+    });
+
+    eka2l1::common::ro_buf_stream raw_stream(const_cast<std::uint8_t *>(raw_rom.data()), raw_rom.size());
+    auto raw_parsed = eka2l1::loader::load_rom(&raw_stream);
+    REQUIRE(raw_parsed.has_value());
+    const auto cold_ent = raw_parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\cold_oem.dll"});
+    const auto hot_ent = raw_parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\hot_span.bin"});
+    const auto ff_ent = raw_parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\ff_pad.bin"});
+    const auto zero_ent = raw_parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\zero_pad.bin"});
+    const auto store_ent = raw_parsed->burn_tree_find_entry(eka2l1::guest_path{u"Z:\\sys\\bin\\store_blob.bin"});
+    REQUIRE(cold_ent.has_value());
+    REQUIRE(hot_ent.has_value());
+    REQUIRE(ff_ent.has_value());
+    REQUIRE(zero_ent.has_value());
+    REQUIRE(store_ent.has_value());
+
+    const std::vector<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>> meta = {
+        { cold_ent->address_lin, uids[0], uids[1], uids[2], e32_sid, 7U },
+        { ff_ent->address_lin, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0U, 4U },
+        { hot_ent->address_lin, 0xDEADBEEFU, 0xDEADBEEFU, 0xDEADBEEFU, 0U, 4U },
+        { store_ent->address_lin, 0xDEADBEEFU, 0xDEADBEEFU, 0xDEADBEEFU, 0U, 4U },
+        { zero_ent->address_lin, 0U, 0U, 0U, 0U, 4U },
+    };
+    const auto seekable = build_seekable_rom_container(raw_rom, 4096, meta);
+
+    const std::string rom_path = eka2l1::add_path(root, "seekable.rom");
+    const std::string ptr_path = eka2l1::add_path(root, "SYM.ROM");
+    {
+        std::ofstream f(rom_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(seekable.data()), static_cast<std::streamsize>(seekable.size()));
+    }
+    {
+        std::ofstream f(ptr_path + ".path", std::ios::binary);
+        f << rom_path << "\n";
+    }
+
+    REQUIRE(eka2l1::loader::is_seekable_rom_file(eka2l1::host_path{rom_path}));
+    REQUIRE(eka2l1::loader::is_seekable_rom_file(eka2l1::host_path{ptr_path}));
+    REQUIRE_FALSE(eka2l1::loader::is_gzip_file(eka2l1::host_path{ptr_path}));
+
+    auto pager = eka2l1::loader::paged_rom::open(eka2l1::host_path{ptr_path});
+    REQUIRE(pager != nullptr);
+    REQUIRE(pager->raw_size() == raw_rom.size());
+    REQUIRE(pager->chunk_size() == 4096);
+
+    auto parsed = eka2l1::loader::load_rom_from_pager(pager.get());
+    REQUIRE(parsed.has_value());
+    REQUIRE(pager->chunks_loaded_count() == 0);
+    REQUIRE(parsed->entry_meta.count(cold_ent->address_lin) == 1);
+
+    // Exercise both flexible and multiple memory models.
+    for (const auto model_type : { eka2l1::mem::mem_model_type::flexible, eka2l1::mem::mem_model_type::multiple }) {
+        eka2l1::config::state conf;
+        eka2l1::memory_system mem(nullptr, &conf, model_type, false);
+        void *rom_buf = eka2l1::common::map_memory(raw_rom.size());
+        REQUIRE(rom_buf != nullptr);
+        REQUIRE(eka2l1::common::commit(rom_buf, raw_rom.size(), prot_read_write));
+
+        const eka2l1::address rom_base = parsed->header.rom_base;
+        auto *ctrl = mem.get_control();
+        const std::size_t total_pages = (raw_rom.size() + 4095) / 4096;
+        for (std::size_t p = 0; p < total_pages;) {
+            eka2l1::mem::page_table *pt = ctrl->create_new_page_table();
+            REQUIRE(pt != nullptr);
+            const eka2l1::address table_base = rom_base + static_cast<eka2l1::address>(p * 4096);
+            const std::size_t count = std::min<std::size_t>(pt->count(), total_pages - p);
+            for (std::size_t i = 0; i < count; ++i) {
+                auto *pi = pt->get_page_info(i);
+                pi->host_addr = static_cast<std::uint8_t *>(rom_buf) + (p + i) * 4096;
+                pi->perm = prot_read_write_exec;
+            }
+            ctrl->assign_page_table(pt, table_base, eka2l1::mem::MMU_ASSIGN_GLOBAL);
+            p += count;
+        }
+
+        pager->bind_target(static_cast<std::uint8_t *>(rom_buf), raw_rom.size());
+        ctrl->set_rom_pager(rom_base, static_cast<const std::uint8_t *>(rom_buf), raw_rom.size(),
+            pager->chunk_shift(), pager->loaded_bits(), pager->chunk_count(), pager);
+
+        eka2l1::io_system io;
+        auto rom_fs = eka2l1::create_rom_filesystem(&(*parsed), &mem, epocver::epoc94, "TEST-1");
+        io.add_filesystem(rom_fs);
+        const std::string zroot = eka2l1::add_path(root, model_type == eka2l1::mem::mem_model_type::flexible ? "z_flex/" : "z_mul/");
+        eka2l1::common::create_directories(eka2l1::host_path{zroot});
+        REQUIRE(io.mount_physical_path(drive_z, drive_media::rom, io_attrib_internal | io_attrib_write_protected,
+            eka2l1::host_path{zroot}));
+
+        const auto cold_info = io.get_entry_info(eka2l1::guest_path{u"Z:\\sys\\bin\\cold_oem.dll"});
+        REQUIRE(cold_info.has_value());
+        REQUIRE(cold_info->has_cached_uids);
+        REQUIRE(cold_info->cached_uids == std::array<std::uint32_t, 3>{ uids[0], uids[1], uids[2] });
+        REQUIRE(cold_info->has_cached_sid);
+        REQUIRE(cold_info->cached_sid == e32_sid);
+
+        auto dir = io.open_dir(eka2l1::guest_path{u"Z:\\sys\\bin\\*"}, { uids[0], uids[1], uids[2] },
+            io_attrib_include_file | io_attrib_allow_uid);
+        REQUIRE(dir != nullptr);
+        auto found = dir->get_next_entry();
+        REQUIRE(found.has_value());
+        REQUIRE(found->name.utf8() == "cold_oem.dll");
+        REQUIRE_FALSE(dir->get_next_entry().has_value());
+        REQUIRE(pager->chunks_loaded_count() == 0);
+
+        auto hot_file = io.open_file(eka2l1::guest_path{u"Z:\\sys\\bin\\hot_span.bin"}, READ_MODE | BIN_MODE);
+        REQUIRE(hot_file != nullptr);
+        REQUIRE(pager->chunks_loaded_count() == 0);
+        std::vector<std::uint8_t> hot_read(hot_span.size());
+        REQUIRE(hot_file->read_file(hot_read.data(), 1, static_cast<std::uint32_t>(hot_read.size())) == hot_span.size());
+        REQUIRE(hot_read == hot_span);
+        const std::uint32_t after_hot = pager->chunks_loaded_count();
+        REQUIRE(after_hot > 0);
+        REQUIRE(after_hot < pager->chunk_count());
+
+        // Single-byte get_host_pointer on an unpaged chunk faults that chunk; ensure_rom_host_range
+        // across a chunk boundary faults both adjacent chunks cleanly.
+        const std::uint32_t cold_chunk_base = (cold_ent->address_lin & ~4095U);
+        const std::uint32_t cross_addr = cold_chunk_base + 4094U;
+        if (cross_addr + 8 <= rom_base + raw_rom.size()) {
+            void *cross_host = ctrl->get_host_pointer(0, cross_addr);
+            REQUIRE(cross_host != nullptr);
+            REQUIRE(mem.ensure_rom_host_range(cross_host, 8));
+            REQUIRE(std::memcmp(cross_host, raw_rom.data() + (cross_addr - rom_base), 8) == 0);
+        }
+
+        std::vector<std::uint8_t> buf_check(9000);
+        REQUIRE(mem.read(ff_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
+        REQUIRE(buf_check == ff_pad);
+        REQUIRE(mem.read(zero_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
+        REQUIRE(buf_check == zero_pad);
+        REQUIRE(mem.read(store_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
+        REQUIRE(buf_check == store_blob);
+
+        const auto raw_hot = io.get_raw_path(eka2l1::guest_path{u"Z:\\sys\\bin\\hot_span.bin"});
+        REQUIRE(raw_hot.has_value());
+        REQUIRE(eka2l1::common::file_size(*raw_hot) == hot_span.size());
+
+        // Reboot simulation: clear_rom_pager + unbind + rebind must reload cleanly.
+        ctrl->clear_rom_pager();
+        pager->unbind_target();
+        std::memset(rom_buf, 0, raw_rom.size());
+        pager->bind_target(static_cast<std::uint8_t *>(rom_buf), raw_rom.size());
+        ctrl->set_rom_pager(rom_base, static_cast<const std::uint8_t *>(rom_buf), raw_rom.size(),
+            pager->chunk_shift(), pager->loaded_bits(), pager->chunk_count(), pager);
+        REQUIRE(pager->chunks_loaded_count() == 0);
+        std::vector<std::uint8_t> hot_after_reboot(hot_span.size());
+        REQUIRE(mem.read(hot_ent->address_lin, hot_after_reboot.data(), static_cast<std::uint32_t>(hot_after_reboot.size())));
+        REQUIRE(hot_after_reboot == hot_span);
+
+        ctrl->clear_rom_pager();
+        pager->unbind_target();
+        eka2l1::common::unmap_memory(rom_buf, raw_rom.size());
+    }
+
+    // load_rom_file_to_memory fallback on EKA2ROM1 must reconstruct byte-identical ROM.
+    void *full_buf = nullptr;
+    std::size_t full_sz = 0;
+    std::size_t full_cap = 0;
+    REQUIRE(eka2l1::loader::load_rom_file_to_memory(eka2l1::host_path{ptr_path}, full_buf, full_sz, full_cap));
+    REQUIRE(full_sz == raw_rom.size());
+    REQUIRE(std::memcmp(full_buf, raw_rom.data(), full_sz) == 0);
+    eka2l1::common::unmap_memory(full_buf, full_cap);
+
+    // Corrupt EKA2ROM1 containers must be rejected cleanly.
+    {
+        auto bad_ver = seekable;
+        bad_ver[8] = 99;
+        const std::string p = eka2l1::add_path(root, "bad_ver.rom");
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(bad_ver.data()), static_cast<std::streamsize>(bad_ver.size()));
+        f.close();
+        REQUIRE(eka2l1::loader::paged_rom::open(eka2l1::host_path{p}) == nullptr);
+    }
+    {
+        auto trunc = seekable;
+        trunc.resize(trunc.size() / 2);
+        const std::string p = eka2l1::add_path(root, "trunc.rom");
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(trunc.data()), static_cast<std::streamsize>(trunc.size()));
+        f.close();
+        REQUIRE(eka2l1::loader::paged_rom::open(eka2l1::host_path{p}) == nullptr);
+    }
+    {
+        auto bad_payload = seekable;
+        std::uint32_t ccount = 0;
+        std::memcpy(&ccount, bad_payload.data() + 20, 4);
+        std::uint32_t bad_ci = 0xFFFFFFFFU;
+        for (std::uint32_t ci = 0; ci < ccount; ++ci) {
+            std::uint64_t doff = 0;
+            std::uint32_t csz = 0;
+            std::uint32_t cflags = 0;
+            std::memcpy(&doff, bad_payload.data() + 64 + ci * 16, 8);
+            std::memcpy(&csz, bad_payload.data() + 64 + ci * 16 + 8, 4);
+            std::memcpy(&cflags, bad_payload.data() + 64 + ci * 16 + 12, 4);
+            if ((cflags & 3U) == 1U && csz > 8) {
+                bad_payload[static_cast<std::size_t>(doff + csz / 2)] ^= 0xFFU;
+                bad_ci = ci;
+                break;
+            }
+        }
+        REQUIRE(bad_ci != 0xFFFFFFFFU);
+        const std::string p = eka2l1::add_path(root, "bad_deflate.rom");
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(bad_payload.data()), static_cast<std::streamsize>(bad_payload.size()));
+        f.close();
+        auto bad_pager = eka2l1::loader::paged_rom::open(eka2l1::host_path{p});
+        REQUIRE(bad_pager != nullptr);
+        std::vector<std::uint8_t> tmp_buf(raw_rom.size());
+        bad_pager->bind_target(tmp_buf.data(), tmp_buf.size());
+        REQUIRE_FALSE(bad_pager->ensure_chunks(bad_ci, bad_ci));
+        REQUIRE(bad_pager->chunks_loaded_count() == 0);
     }
 
     eka2l1::common::delete_folder(eka2l1::host_path{root});

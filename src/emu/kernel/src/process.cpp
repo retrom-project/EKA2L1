@@ -739,4 +739,15 @@ namespace eka2l1 {
     void *get_raw_pointer(kernel::process *pr, address addr) {
         return pr->get_ptr_on_addr_space(addr);
     }
+
+    void ensure_rom_host_range_for_process(kernel::process *pr, const void *host_ptr, std::size_t length) {
+        if (!pr || !host_ptr || length == 0) {
+            return;
+        }
+        if (kernel_system *kern = pr->get_kernel_object_owner()) {
+            if (memory_system *mem = kern->get_memory_system()) {
+                mem->ensure_rom_host_range(host_ptr, length);
+            }
+        }
+    }
 }

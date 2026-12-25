@@ -86,6 +86,10 @@ namespace eka2l1 {
         using uid = std::uint64_t;
     }
 
+    namespace loader {
+        class paged_rom;
+    }
+
     namespace config {
         struct state;
         class app_settings;
@@ -345,6 +349,7 @@ namespace eka2l1 {
         mutable std::atomic<kernel::uid> uid_counter_;
         void *rom_map_;
         std::size_t rom_map_size_;
+        std::shared_ptr<loader::paged_rom> rom_pager_;
 
         std::uint64_t base_time_;
         std::uint32_t cpu_hz_;
@@ -569,7 +574,12 @@ namespace eka2l1 {
         bool map_rom(const mem::vm_address addr, const host_path &path);
         bool map_rom_buffer(const mem::vm_address addr, void *mapped_buf, const std::size_t rom_size,
             const std::size_t mapped_capacity);
+        bool map_rom_paged(const mem::vm_address addr, std::shared_ptr<loader::paged_rom> pager);
         void unmap_rom();
+
+        std::shared_ptr<loader::paged_rom> get_rom_pager() const {
+            return rom_pager_;
+        }
 
         bool is_address_in_rom(const address addr) const;
 

@@ -58,6 +58,10 @@ namespace eka2l1 {
     }
 
     bool memory_system::read(const address addr, void *data, uint32_t size) {
+        if (size > 0 && !ensure_rom_range(addr, size)) {
+            return false;
+        }
+
         void *ptr = get_real_pointer(addr);
 
         if (!ptr) {
@@ -69,6 +73,10 @@ namespace eka2l1 {
     }
 
     bool memory_system::write(const address addr, void *data, uint32_t size) {
+        if (size > 0 && !ensure_rom_range(addr, size)) {
+            return false;
+        }
+
         void *ptr = get_real_pointer(addr);
 
         if (!ptr) {

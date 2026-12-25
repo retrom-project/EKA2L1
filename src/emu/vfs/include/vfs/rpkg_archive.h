@@ -29,6 +29,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace eka2l1 {
@@ -82,6 +83,12 @@ namespace eka2l1 {
         mutable std::unordered_map<std::string, std::list<cache_item>::iterator> cache_map_;
         mutable std::size_t cache_bytes_ = 0;
 
+        mutable std::mutex access_trace_mutex_;
+        mutable std::unordered_set<std::string> accessed_set_;
+        mutable std::vector<std::string> accessed_order_;
+
+        void record_entry_access(const std::string &rel_lower) const;
+
         static constexpr std::size_t kMaxCacheBytes = 8 * 1024 * 1024;
         static constexpr std::size_t kMaxCacheEntryBytes = 4 * 1024 * 1024;
 
@@ -125,5 +132,6 @@ namespace eka2l1 {
         std::shared_ptr<const std::vector<std::uint8_t>> read_decompressed_entry(const rpkg_entry_record &rec) const;
         bool read_entry_prefix(const rpkg_entry_record &rec, void *dst, std::size_t len) const;
         bool extract_to_file(const rpkg_entry_record &rec, const host_path &dest) const;
+        std::vector<std::string> accessed_entries() const;
     };
 }

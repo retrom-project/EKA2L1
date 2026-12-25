@@ -112,8 +112,8 @@ namespace eka2l1 {
             : parent(supreme_mother)
             , file(entry)
             , mem(mem)
+            , file_ptr(nullptr)
             , input_path(inpp) {
-            file_ptr = mem ? ptr<std::uint8_t>(file.address_lin).get(mem) : nullptr;
             crr_pos = 0;
         }
 
@@ -126,15 +126,26 @@ namespace eka2l1 {
         }
 
         size_t read_file(void *data, uint32_t size, uint32_t count) override {
-            if (!file_ptr || crr_pos >= file.size) {
+            if (!mem || crr_pos >= file.size) {
                 return 0;
             }
-            auto will_read = std::min((uint64_t)count * size, file.size - crr_pos);
-            memcpy(data, &file_ptr[crr_pos], will_read);
+            const std::uint64_t will_read = std::min(static_cast<std::uint64_t>(count) * size, file.size - crr_pos);
+            if (will_read == 0) {
+                return 0;
+            }
+            const address read_addr = static_cast<address>(file.address_lin + crr_pos);
+            if (!mem->ensure_rom_range(read_addr, static_cast<std::size_t>(will_read))) {
+                return 0;
+            }
+            std::uint8_t *src = ptr<std::uint8_t>(read_addr).get(mem);
+            if (!src) {
+                return 0;
+            }
+            memcpy(data, src, static_cast<std::size_t>(will_read));
 
             crr_pos += will_read;
 
-            return static_cast<int>(will_read);
+            return static_cast<size_t>(will_read);
         }
 
         int file_mode() const override {
@@ -1327,7 +1338,7 @@ namespace eka2l1 {
                 if ((info->type == io_component_type::file) && (attribute & io_attrib_allow_uid)
                     && (utype_.uid1 || utype_.uid2 || utype_.uid3)) {
                     const bool touched = is_raw_touched_ && is_raw_touched_(rec.rel_lower);
-                    if (rec.in_archive && !touched && rec.uid_cached) {
+                    if (!touched && rec.uid_cached) {
                         if (!rec.has_valid_uid) {
                             continue;
                         }
@@ -1559,6 +1570,9 @@ namespace eka2l1 {
 
         bool extract_rom_entry_to_file(const loader::rom_entry &ent, const host_path &dest) const {
             if (!mem) {
+                return false;
+            }
+            if (ent.size > 0 && !mem->ensure_rom_range(ent.address_lin, ent.size)) {
                 return false;
             }
             std::uint8_t *src = ptr<std::uint8_t>(ent.address_lin).get(mem);
@@ -1899,6 +1913,16 @@ namespace eka2l1 {
                         extra.data_size = extra.is_dir ? 0 : rent.size;
                         extra.time = rtime;
                         extra.in_archive = false;
+                        if (!extra.is_dir && rom_cache && !rom_cache->entry_meta.empty()) {
+                            const auto mit = rom_cache->entry_meta.find(rent.address_lin);
+                            if (mit != rom_cache->entry_meta.end()) {
+                                extra.uid_cached = true;
+                                extra.has_valid_uid = mit->second.has_valid_checked_uid;
+                                extra.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                                extra.sid_cached = true;
+                                extra.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                            }
+                        }
                         merged.push_back(std::move(extra));
                     }
                 }
@@ -1928,6 +1952,15 @@ namespace eka2l1 {
                 info.full_path = path;
                 info.last_write = rom_timestamp();
                 info.attribute = drv_attrib;
+                if (rom_cache && !rom_cache->entry_meta.empty()) {
+                    const auto mit = rom_cache->entry_meta.find(entry->address_lin);
+                    if (mit != rom_cache->entry_meta.end()) {
+                        info.has_cached_uids = true;
+                        info.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                        info.has_cached_sid = true;
+                        info.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                    }
+                }
                 return info;
             }
 
@@ -2000,6 +2033,10 @@ namespace eka2l1 {
             }
 
             return std::nullopt;
+        }
+
+        std::vector<std::string> get_accessed_archive_entries() const override {
+            return rpkg_ ? rpkg_->accessed_entries() : std::vector<std::string>{};
         }
     };
 
@@ -2201,6 +2238,19 @@ namespace eka2l1 {
         }
 
         return std::nullopt;
+    }
+
+    std::vector<std::string> io_system::get_accessed_rofs_entries() const {
+        const std::lock_guard<std::mutex> guard(const_cast<std::mutex &>(access_lock));
+
+        for (const auto &[id, fs] : filesystems) {
+            auto entries = fs->get_accessed_archive_entries();
+            if (!entries.empty()) {
+                return entries;
+            }
+        }
+
+        return {};
     }
 
     std::optional<guest_path> io_system::find_entry_with_address(const guest_path &clue, const address addr) {

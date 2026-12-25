@@ -29,6 +29,14 @@ from typing import Dict, List, Optional, Tuple
 E32IMG_SIGNATURE = b"EPOC"
 E32_COMPRESS_BYTEPAIR = 0x102822AA
 ZIP_FIXED_DATE_TIME = (2008, 1, 1, 0, 0, 0)
+SEEKABLE_ROM_MAGIC = b"EKA2ROM1"
+SEEKABLE_ROM_VERSION = 1
+SEEKABLE_ROM_HEADER_SIZE = 64
+SEEKABLE_CHUNK_STORE = 0
+SEEKABLE_CHUNK_DEFLATE = 1
+SEEKABLE_CHUNK_ZERO = 2
+SEEKABLE_CHUNK_FILL_FF = 3
+DEFAULT_ROM_CHUNK_SIZE = 16384
 
 
 @dataclass
@@ -38,28 +46,109 @@ class ArchiveEntry:
     data: bytes
 
 
+@dataclass
+class RomFileSpan:
+    rel_orig: str
+    rel_lower: str
+    addr_lin: int
+    offset: int
+    size: int
+    data: bytes
+
+
+@dataclass
+class RomLayout:
+    rom_base: int
+    rom_size: int
+    dir_spans: List[Tuple[int, int]]
+    files: Dict[str, RomFileSpan]
+
+
 def _is_gzip(data: bytes) -> bool:
     return len(data) >= 2 and data[0] == 0x1F and data[1] == 0x8B
+
+
+def _is_seekable_rom(data: bytes) -> bool:
+    return len(data) >= SEEKABLE_ROM_HEADER_SIZE and data[:8] == SEEKABLE_ROM_MAGIC
+
+
+def decode_seekable_rom(data: bytes) -> bytes:
+    if not _is_seekable_rom(data):
+        raise ValueError("Not an EKA2ROM1 seekable ROM container")
+    (
+        version,
+        flags,
+        chunk_size,
+        chunk_count,
+        raw_size,
+        _rom_base,
+        _rom_size,
+        index_offset,
+        _meta_offset,
+        _meta_comp_size,
+        _meta_raw_size,
+        raw_crc32,
+        _reserved,
+    ) = struct.unpack_from("<IIIIQIIIIIIII", data, 8)
+    if version != SEEKABLE_ROM_VERSION or flags != 0:
+        raise ValueError(f"Unsupported EKA2ROM1 version={version} flags={flags}")
+    if chunk_size < 4096 or chunk_size > 262144 or (chunk_size & (chunk_size - 1)) != 0:
+        raise ValueError(f"Invalid EKA2ROM1 chunk_size={chunk_size}")
+    expected_chunks = (raw_size + chunk_size - 1) // chunk_size
+    if chunk_count != expected_chunks:
+        raise ValueError(f"Chunk count mismatch: {chunk_count} != {expected_chunks}")
+    out = bytearray(raw_size)
+    for ci in range(chunk_count):
+        data_offset, comp_size, cflags = struct.unpack_from("<QII", data, index_offset + ci * 16)
+        method = cflags & 3
+        off = ci * chunk_size
+        raw_len = min(chunk_size, raw_size - off)
+        if method == SEEKABLE_CHUNK_ZERO:
+            pass
+        elif method == SEEKABLE_CHUNK_FILL_FF:
+            out[off : off + raw_len] = b"\xff" * raw_len
+        elif method == SEEKABLE_CHUNK_STORE:
+            chunk = data[data_offset : data_offset + comp_size]
+            if len(chunk) != raw_len:
+                raise ValueError(f"Stored chunk {ci} length mismatch")
+            out[off : off + raw_len] = chunk
+        elif method == SEEKABLE_CHUNK_DEFLATE:
+            chunk = zlib.decompress(data[data_offset : data_offset + comp_size], -zlib.MAX_WBITS)
+            if len(chunk) != raw_len:
+                raise ValueError(f"Deflated chunk {ci} length mismatch")
+            out[off : off + raw_len] = chunk
+        else:
+            raise ValueError(f"Unknown chunk method {method}")
+    raw_bytes = bytes(out)
+    if raw_crc32 != 0 and (zlib.crc32(raw_bytes) & 0xFFFFFFFF) != raw_crc32:
+        raise ValueError("EKA2ROM1 CRC32 mismatch")
+    return raw_bytes
 
 
 def read_rom_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         raw = f.read()
+    if _is_seekable_rom(raw):
+        return decode_seekable_rom(raw)
     if _is_gzip(raw):
         return gzip.decompress(raw)
     return raw
 
 
-def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
+def parse_rom_layout(rom_data: bytes) -> RomLayout:
     if len(rom_data) < 512:
         raise ValueError(f"ROM image too small ({len(rom_data)} bytes)")
-    rom_base, _rom_size, root_dir_list_addr = struct.unpack_from("<III", rom_data, 140)
+    rom_base, rom_size, root_dir_list_addr = struct.unpack_from("<III", rom_data, 140)
     rdl_off = root_dir_list_addr - rom_base
     if rdl_off < 0 or rdl_off + 4 > len(rom_data):
         raise ValueError("Invalid ROM root_dir_list offset")
 
     num_roots = struct.unpack_from("<I", rom_data, rdl_off)[0]
-    entries: Dict[str, Tuple[str, bytes]] = {}
+    dir_spans: List[Tuple[int, int]] = [
+        (0, 512),
+        (rdl_off, min(len(rom_data), rdl_off + 4 + num_roots * 8)),
+    ]
+    files: Dict[str, RomFileSpan] = {}
     visited_dirs: set[int] = set()
 
     def walk_dir(dir_off: int, prefix: str) -> None:
@@ -67,9 +156,10 @@ def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
             return
         visited_dirs.add(dir_off)
         dsize = struct.unpack_from("<I", rom_data, dir_off)[0]
+        loop_end = min(len(rom_data), dir_off + dsize)
+        dir_spans.append((dir_off, loop_end))
         pos = dir_off + 4
         # Match EKA2L1 rom.cpp::read_rom_dir(): loop while (tell() - dir_off) < dsize.
-        loop_end = min(len(rom_data), dir_off + dsize)
         while pos < loop_end and pos + 10 <= len(rom_data):
             esz, eaddr, attrib, nlen = struct.unpack_from("<IIBB", rom_data, pos)
             pos += 10
@@ -84,12 +174,20 @@ def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
             if attrib & 0x10:
                 walk_dir(eaddr - rom_base, rel)
             else:
+                eoff = eaddr - rom_base
                 if esz == 0:
-                    entries[rel.lower()] = (rel, b"")
-                else:
-                    eoff = eaddr - rom_base
-                    if 0 <= eoff <= len(rom_data) and eoff + esz <= len(rom_data):
-                        entries[rel.lower()] = (rel, rom_data[eoff : eoff + esz])
+                    files[rel.lower()] = RomFileSpan(
+                        rel_orig=rel, rel_lower=rel.lower(), addr_lin=eaddr, offset=max(0, eoff), size=0, data=b""
+                    )
+                elif 0 <= eoff <= len(rom_data) and eoff + esz <= len(rom_data):
+                    files[rel.lower()] = RomFileSpan(
+                        rel_orig=rel,
+                        rel_lower=rel.lower(),
+                        addr_lin=eaddr,
+                        offset=eoff,
+                        size=esz,
+                        data=rom_data[eoff : eoff + esz],
+                    )
 
     for i in range(num_roots):
         off = rdl_off + 4 + i * 8
@@ -98,7 +196,12 @@ def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
         _hw, addr = struct.unpack_from("<II", rom_data, off)
         walk_dir(addr - rom_base, "")
 
-    return entries
+    return RomLayout(rom_base=rom_base, rom_size=rom_size, dir_spans=dir_spans, files=files)
+
+
+def parse_rom_entries(rom_data: bytes) -> Dict[str, Tuple[str, bytes]]:
+    layout = parse_rom_layout(rom_data)
+    return {k: (span.rel_orig, span.data) for k, span in layout.files.items()}
 
 
 def normalize_rel_path(raw: str) -> str:
@@ -594,9 +697,230 @@ def symbian_checked_uid_extra(data: bytes) -> bytes:
     return struct.pack("<HH", 0x5953, 0)
 
 
-def _deflate_size(data: bytes, level: int) -> int:
+def _deflate_raw(data: bytes, level: int) -> bytes:
     co = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
-    return len(co.compress(data) + co.flush())
+    return co.compress(data) + co.flush()
+
+
+def _deflate_size(data: bytes, level: int) -> int:
+    return len(_deflate_raw(data, level))
+
+
+_ROM_TIER1_BOOT_BIN_PREFIXES = (
+    # Core Symbian EKA2 kernel / base / libc / runtime libraries
+    "euser", "ekern", "efsrv", "e32", "estor", "bafl", "hal", "sysutil",
+    "featmgr", "centralrepository", "cenrep", "ecom", "ezlib", "charconv",
+    "f32", "eloc", "edisp", "exstart", "drtaeabi", "scppnwdl", "dfpaeabi",
+    "dfprvct", "drtrvct", "usrt", "estlib", "econs", "etul", "edll", "eexe",
+    "libc", "libm", "libpthread", "libdl", "libz", "libstdcpp", "stdcpp",
+    "libcrypt", "libssl", "libcrt0",
+    # Core windowing, graphics, fonts, skins, UI framework
+    "fbs", "fnt", "freetype", "gdi", "bitgdi", "scdv", "ws32", "wserv",
+    "apgrfx", "apparc", "apmime", "apfile", "apserv", "aplist",
+    "cone", "eik", "avkon", "akn", "uiklaf", "uikon", "cdlengine",
+    "skin", "commonengine", "commonui", "oommonitor", "goommonitor",
+    "alf", "hitchcock", "huirenderer", "touch", "peninput", "fep", "pti",
+    "platformenv", "directorylocalizer", "numbergrouping", "starter", "s60",
+    # Graphics & media APIs used by Symbian games
+    "libgles", "libegl", "egl", "gles", "openvg", "libopenvg", "opengl", "m3g",
+    "mmf", "mediaclient", "devsound", "audio", "dsp", "imageconversion", "icl",
+    "svg", "nvg", "hwrm", "remcon", "sensrv", "esock", "insock", "commdb",
+    "commsdat", "etel", "c32",
+)
+
+_ROM_COLD_OEM_BIN_PREFIXES = (
+    "cam", "mcam", "ecam", "video", "browser", "webkit", "wml", "rss", "feeds",
+    "msg", "msv", "sms", "mms", "imap", "pop3", "smtp", "email", "mail", "bio",
+    "phone", "pbk", "cnt", "calen", "agenda", "clock", "note", "calc", "voice",
+    "voip", "sip", "sim", "sat", "ussd", "call", "logs", "speeddial",
+    "bt", "obex", "wlan", "wifi", "usb", "irda", "sync", "dm", "oma", "fota",
+    "vpn", "upnp", "dlna", "midp", "java", "j9", "jvm", "jrt", "lbs", "epos",
+    "lmk", "wmdrm", "hlp", "help", "welcome", "wizard", "fmradio", "radio",
+    "podcast", "music", "mpx", "gallery", "mgx", "photos", "realplayer",
+    "helix", "hx", "nokia", "ovi", "store", "maps", "nav", "syncml",
+    "sipsw", "im", "chat", "ptt", "poc", "push", "wappush", "supl",
+    "devdiag", "diag", "test", "demo", "tutorial", "screensaver", "themes",
+)
+
+
+def rom_entry_locality_tier(rel_lower: str) -> int:
+    """Classify a SYM.ROM entry into a generic Symbian OS locality tier (1=hot, 2=warm, 3=cold)."""
+    if not rel_lower.startswith(("sys/bin/", "system/libs/", "system/programs/")):
+        # Non-binary ROM files (charconv, private registries, sys/data) are tiny and boot-hot.
+        return 1
+    base = rel_lower.rsplit("/", 1)[-1]
+    if base.startswith(_ROM_TIER1_BOOT_BIN_PREFIXES):
+        return 1
+    if base.startswith(_ROM_COLD_OEM_BIN_PREFIXES):
+        return 3
+    return 2
+
+
+def build_rom_entry_meta_table(layout: RomLayout, level: int = 6) -> Tuple[bytes, int, int]:
+    """Build DEFLATE-compressed CheckedUid + E32Image SID cache for all SYM.ROM entries."""
+    records: List[Tuple[int, int, int, int, int, int]] = []
+    seen_addrs: set[int] = set()
+    for span in layout.files.values():
+        if span.addr_lin in seen_addrs:
+            continue
+        seen_addrs.add(span.addr_lin)
+        data = span.data
+        u1 = u2 = u3 = 0xDEADBEEF
+        sid = 0
+        mflags = 0
+        if len(data) >= 4:
+            (u1,) = struct.unpack_from("<I", data, 0)
+        if len(data) >= 8:
+            (u2,) = struct.unpack_from("<I", data, 4)
+        if len(data) >= 12:
+            (u3,) = struct.unpack_from("<I", data, 8)
+            mflags |= 4
+        if len(data) >= 16:
+            (declared_crc,) = struct.unpack_from("<I", data, 12)
+            if _checked_uid_crc(u1, u2, u3) == declared_crc:
+                mflags |= 1
+                if len(data) >= 132 and data[16:20] == E32IMG_SIGNATURE:
+                    (eflags,) = struct.unpack_from("<I", data, 44)
+                    if ((eflags >> 24) & 0xF) == 2:
+                        (sid,) = struct.unpack_from("<I", data, 128)
+                        mflags |= 2
+        records.append((span.addr_lin, u1, u2, u3, sid, mflags))
+
+    records.sort(key=lambda r: r[0])
+    raw = bytearray(struct.pack("<I", len(records)))
+    for rec in records:
+        raw.extend(struct.pack("<IIIIII", *rec))
+    raw_bytes = bytes(raw)
+    comp = _deflate_raw(raw_bytes, level)
+    return comp, len(raw_bytes), len(records)
+
+
+def encode_seekable_rom(
+    rom_data: bytes,
+    chunk_size: int = DEFAULT_ROM_CHUNK_SIZE,
+    level: int = 6,
+) -> Tuple[bytes, Dict[str, object]]:
+    """Encode raw SYM.ROM bytes into a lossless locality-sorted EKA2ROM1 container."""
+    if chunk_size < 4096 or chunk_size > 262144 or (chunk_size & (chunk_size - 1)) != 0:
+        raise ValueError(f"chunk_size must be a power of 2 in [4096, 262144], got {chunk_size}")
+    layout = parse_rom_layout(rom_data)
+    raw_size = len(rom_data)
+    chunk_count = (raw_size + chunk_size - 1) // chunk_size
+
+    # Assign each chunk its hottest overlapping tier (0=header/dir tree, 1=core OS, 2=other, 3=cold OEM).
+    chunk_tiers = [3] * chunk_count
+    chunk_tiers[0] = 0
+    for start, end in layout.dir_spans:
+        if end <= start:
+            continue
+        c0 = max(0, start // chunk_size)
+        c1 = min(chunk_count - 1, (end - 1) // chunk_size)
+        for ci in range(c0, c1 + 1):
+            chunk_tiers[ci] = 0
+
+    for span in layout.files.values():
+        if span.size == 0:
+            continue
+        tier = rom_entry_locality_tier(span.rel_lower)
+        c0 = max(0, span.offset // chunk_size)
+        c1 = min(chunk_count - 1, (span.offset + span.size - 1) // chunk_size)
+        for ci in range(c0, c1 + 1):
+            if tier < chunk_tiers[ci]:
+                chunk_tiers[ci] = tier
+
+    # Order chunks physically by (tier, logical chunk index) to keep each DLL/tier contiguous.
+    physical_order = sorted(range(chunk_count), key=lambda ci: (chunk_tiers[ci], ci))
+
+    meta_comp, meta_raw_size, meta_entries = build_rom_entry_meta_table(layout, level=level)
+    index_offset = SEEKABLE_ROM_HEADER_SIZE
+    index_bytes = chunk_count * 16
+    meta_offset = index_offset + index_bytes
+    payload_start = meta_offset + len(meta_comp)
+
+    index_entries: List[Tuple[int, int, int]] = [(0, 0, 0)] * chunk_count
+    payloads: List[bytes] = []
+    cur_off = payload_start
+    method_counts = {
+        SEEKABLE_CHUNK_STORE: 0,
+        SEEKABLE_CHUNK_DEFLATE: 0,
+        SEEKABLE_CHUNK_ZERO: 0,
+        SEEKABLE_CHUNK_FILL_FF: 0,
+    }
+    tier_end_offsets: Dict[int, int] = {}
+    tier_chunk_counts: Dict[int, int] = {}
+
+    zero_full = b"\x00" * chunk_size
+    ff_full = b"\xff" * chunk_size
+
+    for ci in physical_order:
+        off = ci * chunk_size
+        raw_chunk = rom_data[off : off + chunk_size]
+        raw_len = len(raw_chunk)
+        tier = chunk_tiers[ci]
+        tier_chunk_counts[tier] = tier_chunk_counts.get(tier, 0) + 1
+
+        if raw_chunk == (zero_full if raw_len == chunk_size else b"\x00" * raw_len):
+            index_entries[ci] = (0, 0, SEEKABLE_CHUNK_ZERO)
+            method_counts[SEEKABLE_CHUNK_ZERO] += 1
+        elif raw_chunk == (ff_full if raw_len == chunk_size else b"\xff" * raw_len):
+            index_entries[ci] = (0, 0, SEEKABLE_CHUNK_FILL_FF)
+            method_counts[SEEKABLE_CHUNK_FILL_FF] += 1
+        else:
+            comp = _deflate_raw(raw_chunk, level)
+            if len(comp) < raw_len:
+                index_entries[ci] = (cur_off, len(comp), SEEKABLE_CHUNK_DEFLATE)
+                payloads.append(comp)
+                cur_off += len(comp)
+                method_counts[SEEKABLE_CHUNK_DEFLATE] += 1
+            else:
+                index_entries[ci] = (cur_off, raw_len, SEEKABLE_CHUNK_STORE)
+                payloads.append(raw_chunk)
+                cur_off += raw_len
+                method_counts[SEEKABLE_CHUNK_STORE] += 1
+        tier_end_offsets[tier] = cur_off
+
+    raw_crc32 = zlib.crc32(rom_data) & 0xFFFFFFFF
+    header = struct.pack(
+        "<8sIIIIQIIIIIIII",
+        SEEKABLE_ROM_MAGIC,
+        SEEKABLE_ROM_VERSION,
+        0,  # flags
+        chunk_size,
+        chunk_count,
+        raw_size,
+        layout.rom_base,
+        layout.rom_size,
+        index_offset,
+        meta_offset,
+        len(meta_comp),
+        meta_raw_size,
+        raw_crc32,
+        0,  # reserved
+    )
+    assert len(header) == SEEKABLE_ROM_HEADER_SIZE
+
+    index_blob = bytearray(index_bytes)
+    for ci, (doff, csz, cflags) in enumerate(index_entries):
+        struct.pack_into("<QII", index_blob, ci * 16, doff, csz, cflags)
+
+    out_bytes = b"".join([header, bytes(index_blob), meta_comp, *payloads])
+    rom_stats: Dict[str, object] = {
+        "format": "EKA2ROM1",
+        "chunkSize": chunk_size,
+        "chunkCount": chunk_count,
+        "indexBytes": index_bytes,
+        "metaEntries": meta_entries,
+        "metaCompressedBytes": len(meta_comp),
+        "metaRawBytes": meta_raw_size,
+        "storeChunks": method_counts[SEEKABLE_CHUNK_STORE],
+        "deflateChunks": method_counts[SEEKABLE_CHUNK_DEFLATE],
+        "zeroChunks": method_counts[SEEKABLE_CHUNK_ZERO],
+        "fillFfChunks": method_counts[SEEKABLE_CHUNK_FILL_FF],
+        "tierChunkCounts": tier_chunk_counts,
+        "tierEndOffsets": tier_end_offsets,
+        "rawCrc32": f"{raw_crc32:08x}",
+    }
+    return out_bytes, rom_stats
 
 
 def repack_firmware(
@@ -605,11 +929,15 @@ def repack_firmware(
     out_rofs_path: str,
     out_rom_path: Optional[str] = None,
     gzip_rom: bool = False,
+    seekable_rom: bool = False,
+    rom_chunk_size: int = DEFAULT_ROM_CHUNK_SIZE,
     unwrap_bytepair: bool = False,
     prune_mode: str = "none",
     keep_rejected_fonts: bool = False,
     level: int = 6,
 ) -> Dict[str, object]:
+    if gzip_rom and seekable_rom:
+        raise ValueError("gzip_rom and seekable_rom are mutually exclusive")
     rom_data = read_rom_bytes(rom_path)
     rom_entries = parse_rom_entries(rom_data)
     raw_entries = parse_rpkg_or_zip(rpkg_path)
@@ -684,10 +1012,17 @@ def repack_firmware(
     out_rofs_size = os.path.getsize(out_rofs_path)
     out_rom_size: Optional[int] = None
     out_rom_sha256: Optional[str] = None
+    seekable_rom_stats: Optional[Dict[str, object]] = None
 
     if out_rom_path:
         os.makedirs(os.path.dirname(os.path.abspath(out_rom_path)), exist_ok=True)
-        if gzip_rom:
+        if seekable_rom:
+            seekable_bytes, seekable_rom_stats = encode_seekable_rom(
+                rom_data, chunk_size=rom_chunk_size, level=level
+            )
+            with open(out_rom_path, "wb") as raw_out:
+                raw_out.write(seekable_bytes)
+        elif gzip_rom:
             with open(out_rom_path, "wb") as raw_out:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=level, mtime=0) as gz:
                     gz.write(rom_data)
@@ -720,17 +1055,20 @@ def repack_firmware(
         "outputRofsSha256": out_rofs_sha256,
         "outputRomBytes": out_rom_size,
         "outputRomSha256": out_rom_sha256,
+        "seekableRom": seekable_rom_stats,
         "tierEndOffsets": tier_end_offsets,
     }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Repack Symbian (SYM.ROM, RPKG) into slim ROFS ZIP + optional gzip ROM.")
-    parser.add_argument("--rom", required=True, help="Input SYM.ROM path (raw or gzipped)")
+    parser = argparse.ArgumentParser(description="Repack Symbian (SYM.ROM, RPKG) into slim ROFS ZIP + optional seekable/gzip ROM.")
+    parser.add_argument("--rom", required=True, help="Input SYM.ROM path (raw, gzipped, or EKA2ROM1 seekable)")
     parser.add_argument("--rpkg", required=True, help="Input RPKG/RPK2 or ROFS ZIP path")
     parser.add_argument("--out-rofs", required=True, help="Output ROFS ZIP path")
     parser.add_argument("--out-rom", help="Optional output SYM.ROM path")
     parser.add_argument("--gzip-rom", action="store_true", help="Gzip-compress --out-rom (requires --out-rom)")
+    parser.add_argument("--seekable-rom", action="store_true", help="Emit locality-sorted EKA2ROM1 seekable chunked-DEFLATE ROM (requires --out-rom)")
+    parser.add_argument("--rom-chunk-size", type=int, default=DEFAULT_ROM_CHUNK_SIZE, help="Chunk size in bytes for --seekable-rom (power of 2 in 4096..262144, default 16384)")
     parser.add_argument("--unwrap-bytepair", action="store_true", help="Unwrap BytePair E32Images when smaller under DEFLATE")
     parser.add_argument("--prune", choices=("none", "safe"), default="none", help="Pruning mode: none (lossless) or safe (T2 OEM media/help)")
     parser.add_argument("--keep-rejected-fonts", action="store_true", help="Keep compact .ccc fonts rejected by EKA2L1 FreeType")
@@ -738,8 +1076,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON summary")
 
     args = parser.parse_args(argv)
-    if args.gzip_rom and not args.out_rom:
-        parser.error("--gzip-rom requires --out-rom")
+    if (args.gzip_rom or args.seekable_rom) and not args.out_rom:
+        parser.error("--gzip-rom / --seekable-rom requires --out-rom")
+    if args.gzip_rom and args.seekable_rom:
+        parser.error("--gzip-rom and --seekable-rom are mutually exclusive")
 
     stats = repack_firmware(
         rom_path=args.rom,
@@ -747,6 +1087,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_rofs_path=args.out_rofs,
         out_rom_path=args.out_rom,
         gzip_rom=args.gzip_rom,
+        seekable_rom=args.seekable_rom,
+        rom_chunk_size=args.rom_chunk_size,
         unwrap_bytepair=args.unwrap_bytepair,
         prune_mode=args.prune,
         keep_rejected_fonts=args.keep_rejected_fonts,
@@ -769,6 +1111,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Output ROFS: {stats['outputRofsBytes'] / 1048576:.2f} MiB ({stats['outputEntries']} files: {stats['outputDeflatedEntries']} deflate, {stats['outputStoredEntries']} store) sha256={stats['outputRofsSha256'][:16]}...")
         if stats["outputRomBytes"] is not None:
             print(f"Output ROM:  {stats['outputRomBytes'] / 1048576:.2f} MiB sha256={stats['outputRomSha256'][:16]}...")
+        if stats.get("seekableRom"):
+            sr = stats["seekableRom"]
+            rtiers = ", ".join(f"T{k}@{v / 1048576:.2f}MiB({sr['tierChunkCounts'].get(k, 0)}ch)" for k, v in sorted(sr["tierEndOffsets"].items()))
+            print(f"SeekableROM: chunk={sr['chunkSize'] // 1024}KiB chunks={sr['chunkCount']} (def={sr['deflateChunks']}, store={sr['storeChunks']}, zero={sr['zeroChunks']}, ff={sr['fillFfChunks']}) meta={sr['metaEntries']}({sr['metaCompressedBytes'] / 1024:.1f}KiB) {rtiers}")
         tiers = ", ".join(f"T{k}@{v / 1048576:.2f}MiB" for k, v in sorted(stats["tierEndOffsets"].items()))
         print(f"Tier layout: {tiers}")
 

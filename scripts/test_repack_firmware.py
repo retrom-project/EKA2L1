@@ -259,6 +259,107 @@ class RepackFirmwareTest(unittest.TestCase):
             struct.pack("<HH", 0x5953, 0),
         )
 
+    def test_seekable_rom_roundtrip_locality_and_metadata(self) -> None:
+        # Build a ROM containing cold OEM files, core OS files, zero/0xFF fill, and random incompressible data.
+        import zlib as _zlib
+
+        u1, u2, u3 = 0x10000079, 0x1000008D, 0x100039CE
+        euser_hdr = bytearray(160)
+        struct.pack_into("<IIII", euser_hdr, 0, u1, u2, u3, rf._checked_uid_crc(u1, u2, u3))
+        euser_hdr[16:20] = b"EPOC"
+        struct.pack_into("<I", euser_hdr, 44, 2 << 24)
+        struct.pack_into("<I", euser_hdr, 128, 0x1000ABCD)
+        euser_body = bytes(euser_hdr) + (b"EUSER_CODE_" * 2000)
+
+        # Incompressible pseudo-random bytes (>2 full 16 KiB chunks) to exercise STORE method
+        incomp = bytearray(40000)
+        x = 0x12345678
+        for i in range(len(incomp)):
+            x = (1664525 * x + 1013904223) & 0xFFFFFFFF
+            incomp[i] = (x >> 24) & 0xFF
+
+        rom_bytes = build_synthetic_rom({
+            "sys/bin/cameraapp.exe": b"COLD_CAM___" * 4000,
+            "sys/bin/zero_pad.dat": b"\x00" * 40000,
+            "sys/bin/ff_pad.dat": b"\xff" * 40000,
+            "sys/bin/random_oem.dat": bytes(incomp),
+            "sys/bin/euser.dll": euser_body,
+            "resource/charconv/utf8.rsc": b"CHARCONV_DATA" * 40,
+        })
+
+        seekable, sr = rf.encode_seekable_rom(rom_bytes, chunk_size=16384, level=6)
+        self.assertEqual(seekable[:8], rf.SEEKABLE_ROM_MAGIC)
+        self.assertEqual(rf.decode_seekable_rom(seekable), rom_bytes)
+        self.assertGreaterEqual(sr["zeroChunks"], 1)
+        self.assertGreaterEqual(sr["fillFfChunks"], 1)
+        self.assertGreaterEqual(sr["storeChunks"], 1)
+        self.assertGreaterEqual(sr["deflateChunks"], 1)
+
+        # Inspect physical layout: Tier 0 (header/dir) < Tier 1 (euser) < Tier 3 (interior of cameraapp).
+        layout = rf.parse_rom_layout(rom_bytes)
+        euser_span = layout.files["sys/bin/euser.dll"]
+        cam_span = layout.files["sys/bin/cameraapp.exe"]
+        euser_chunk = (euser_span.offset + euser_span.size // 2) // 16384
+        cam_chunk = (cam_span.offset + cam_span.size // 2) // 16384
+        self.assertGreater(cam_chunk, 0)
+        self.assertNotEqual(euser_chunk, cam_chunk)
+        idx_off = struct.unpack_from("<I", seekable, 40)[0]
+        ch0_off = struct.unpack_from("<QII", seekable, idx_off)[0]
+        euser_off = struct.unpack_from("<QII", seekable, idx_off + euser_chunk * 16)[0]
+        cam_off = struct.unpack_from("<QII", seekable, idx_off + cam_chunk * 16)[0]
+        self.assertLess(ch0_off, euser_off)
+        self.assertLess(euser_off, cam_off)
+
+        # Verify metadata table includes euser.dll CheckedUid + E32Image SID.
+        meta_off, meta_comp_sz, meta_raw_sz = struct.unpack_from("<III", seekable, 44)
+        meta_raw = _zlib.decompress(seekable[meta_off : meta_off + meta_comp_sz], -_zlib.MAX_WBITS)
+        self.assertEqual(len(meta_raw), meta_raw_sz)
+        (entry_count,) = struct.unpack_from("<I", meta_raw, 0)
+        self.assertEqual(entry_count, len(layout.files))
+        by_addr = {}
+        for i in range(entry_count):
+            rec = struct.unpack_from("<IIIIII", meta_raw, 4 + i * 24)
+            by_addr[rec[0]] = rec[1:]
+        euser_meta = by_addr[layout.files["sys/bin/euser.dll"].addr_lin]
+        self.assertEqual(euser_meta[:4], (u1, u2, u3, 0x1000ABCD))
+        self.assertEqual(euser_meta[4], 7)  # valid_checked_uid | has_e32_sid | has_raw_uids
+
+        # End-to-end repack_firmware(..., seekable_rom=True) + re-reading seekable ROM as input.
+        rpkg_bytes = build_synthetic_rpkg([
+            ("Z:\\resource\\versions\\sw.txt", b"V 1.0\\nRM-409\\nNokia"),
+            ("Z:\\sys\\bin\\euser.dll", euser_body),
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            rom_p = os.path.join(td, "sym.rom")
+            rpkg_p = os.path.join(td, "fw.rpkg")
+            out_zip = os.path.join(td, "rofs.zip")
+            out_rom = os.path.join(td, "sym.seekable.rom")
+            out_zip2 = os.path.join(td, "rofs2.zip")
+            with open(rom_p, "wb") as f:
+                f.write(rom_bytes)
+            with open(rpkg_p, "wb") as f:
+                f.write(rpkg_bytes)
+
+            stats = rf.repack_firmware(
+                rom_path=rom_p,
+                rpkg_path=rpkg_p,
+                out_rofs_path=out_zip,
+                out_rom_path=out_rom,
+                seekable_rom=True,
+                rom_chunk_size=16384,
+            )
+            self.assertEqual(stats["droppedRomDuplicates"], 1)
+            self.assertEqual(stats["seekableRom"]["format"], "EKA2ROM1")
+            self.assertEqual(rf.read_rom_bytes(out_rom), rom_bytes)
+
+            # Re-repacking using the seekable ROM as input must deduplicate identically.
+            stats2 = rf.repack_firmware(
+                rom_path=out_rom,
+                rpkg_path=rpkg_p,
+                out_rofs_path=out_zip2,
+            )
+            self.assertEqual(stats2["droppedRomDuplicates"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

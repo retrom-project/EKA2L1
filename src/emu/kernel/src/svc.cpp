@@ -951,7 +951,7 @@ namespace eka2l1::epoc {
         }
 
         std::int32_t size_of_work = read ? (the_des->get_length() - start_offset) : (the_des->get_max_length(callee_process) - start_offset);
-        client_ptr = reinterpret_cast<std::uint8_t *>(the_des->get_pointer_raw(callee_process));
+        client_ptr = reinterpret_cast<std::uint8_t *>(the_des->get_pointer_raw(callee_process, des8 ? 1 : sizeof(std::uint16_t)));
 
         if (read && (size_of_work > copy_info.target_length)) {
             size_of_work = copy_info.target_length;
@@ -984,7 +984,9 @@ namespace eka2l1::epoc {
         }
 
         if (size_of_work > 0) {
-            std::memcpy(read ? info_host_ptr : (client_ptr + start_offset), read ? (client_ptr + start_offset) : info_host_ptr, raw_size_of_work);
+            const void *src_ptr = read ? (client_ptr + start_offset) : info_host_ptr;
+            kern->get_memory_system()->ensure_rom_host_range(src_ptr, raw_size_of_work);
+            std::memcpy(read ? info_host_ptr : (client_ptr + start_offset), src_ptr, raw_size_of_work);
         }
         return (read ? static_cast<std::int32_t>(size_of_work) : epoc::error_none);
     }

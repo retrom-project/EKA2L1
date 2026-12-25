@@ -1893,10 +1893,25 @@ namespace eka2l1 {
             return std::nullopt;
         }
 
+        memory_system *mem = sys->get_memory_system();
+        auto load_rom_icon_bmp = [mem](const address rom_addr) -> epoc::bitwise_bitmap * {
+            if (!rom_addr || !mem->ensure_rom_range(rom_addr, sizeof(epoc::bitwise_bitmap))) {
+                return nullptr;
+            }
+            epoc::bitwise_bitmap *bmp = eka2l1::ptr<epoc::bitwise_bitmap>(rom_addr).get(mem);
+            if (bmp && bmp->data_offset_ > 0 && bmp->header_.bitmap_size >= bmp->header_.header_len) {
+                const std::size_t span = static_cast<std::size_t>(bmp->data_offset_) + bmp->data_size();
+                if (!mem->ensure_rom_range(rom_addr, span)) {
+                    return nullptr;
+                }
+            }
+            return bmp;
+        };
+
         if (registry.app_icons[index * 2].bmp_)
             real_bmp = registry.app_icons[index * 2].bmp_->bitmap_;
         else
-            real_bmp = eka2l1::ptr<epoc::bitwise_bitmap>(registry.app_icons[index * 2].bmp_rom_addr_).get(sys->get_memory_system());
+            real_bmp = load_rom_icon_bmp(registry.app_icons[index * 2].bmp_rom_addr_);
 
         if (!real_bmp) {
             return std::nullopt;
@@ -1905,7 +1920,7 @@ namespace eka2l1 {
         if (registry.app_icons[index * 2 + 1].bmp_)
             real_mask_bmp = registry.app_icons[index * 2 + 1].bmp_->bitmap_;
         else
-            real_mask_bmp = eka2l1::ptr<epoc::bitwise_bitmap>(registry.app_icons[index * 2 + 1].bmp_rom_addr_).get(sys->get_memory_system());
+            real_mask_bmp = load_rom_icon_bmp(registry.app_icons[index * 2 + 1].bmp_rom_addr_);
 
         return std::make_optional(std::make_pair(real_bmp, real_mask_bmp));
     }

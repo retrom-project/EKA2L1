@@ -17,6 +17,7 @@
 #include <kernel/process.h>
 #include <kernel/thread.h>
 #include <kernel/timing.h>
+#include <loader/rom.h>
 #include <package/manager.h>
 #include <services/applist/applist.h>
 #include <services/window/common.h>
@@ -55,6 +56,7 @@ namespace eka2l1::web {
 
         // Scratch storage returned to JS callers on the main thread.
         std::string g_stats_json_cache;
+        std::string g_trace_json_cache;
 
         window_server *get_window_server(kernel_system *kern) {
             if (!kern) {
@@ -1507,6 +1509,26 @@ extern "C" {
         eka2l1::arm::ekalynx_jit_stats jstats {};
         eka2l1::arm::get_ekalynx_jit_stats(jstats);
 
+        bool rom_paged = false;
+        std::uint32_t rom_chunk_size = 0;
+        std::uint32_t rom_chunk_count = 0;
+        std::uint32_t rom_chunks_loaded = 0;
+        std::uint64_t rom_comp_bytes_read = 0;
+        {
+            std::lock_guard<std::mutex> slock(st->sys_mutex);
+            if (st->sys) {
+                if (auto *kern = st->sys->get_kernel_system()) {
+                    if (auto pager = kern->get_rom_pager()) {
+                        rom_paged = true;
+                        rom_chunk_size = pager->chunk_size();
+                        rom_chunk_count = pager->chunk_count();
+                        rom_chunks_loaded = pager->chunks_loaded_count();
+                        rom_comp_bytes_read = pager->compressed_bytes_read();
+                    }
+                }
+            }
+        }
+
         std::ostringstream out;
         out << "{\"initialized\":true"
             << ",\"mounted\":" << (st->mounted.load(std::memory_order_relaxed) ? "true" : "false")
@@ -1556,9 +1578,62 @@ extern "C" {
             << ",\"invalidations\":" << jstats.invalidations
             << ",\"evictions\":" << jstats.evictions
             << ",\"wasmBytes\":" << jstats.wasm_bytes << "}"
+            << ",\"romPaging\":{\"enabled\":" << (rom_paged ? "true" : "false")
+            << ",\"chunkSize\":" << rom_chunk_size
+            << ",\"chunkCount\":" << rom_chunk_count
+            << ",\"chunksLoaded\":" << rom_chunks_loaded
+            << ",\"compressedBytesRead\":" << rom_comp_bytes_read << "}"
             << "}";
 
         eka2l1::web::g_stats_json_cache = out.str();
         return eka2l1::web::g_stats_json_cache.c_str();
+    }
+
+    EMSCRIPTEN_KEEPALIVE const char *eka2l1_web_get_firmware_trace_json() {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            eka2l1::web::g_trace_json_cache = "{\"initialized\":false}";
+            return eka2l1::web::g_trace_json_cache.c_str();
+        }
+        std::shared_ptr<eka2l1::loader::paged_rom> pager;
+        std::vector<std::string> rofs_entries;
+        {
+            std::lock_guard<std::mutex> slock(st->sys_mutex);
+            if (st->sys) {
+                if (auto *kern = st->sys->get_kernel_system()) {
+                    pager = kern->get_rom_pager();
+                }
+                if (auto *io = st->sys->get_io_system()) {
+                    rofs_entries = io->get_accessed_rofs_entries();
+                }
+            }
+        }
+        std::ostringstream out;
+        out << "{\"rom\":{\"enabled\":" << (pager ? "true" : "false");
+        if (pager) {
+            const auto loaded = pager->loaded_chunk_indices();
+            out << ",\"chunkSize\":" << pager->chunk_size()
+                << ",\"chunkCount\":" << pager->chunk_count()
+                << ",\"chunksLoaded\":" << loaded.size()
+                << ",\"compressedBytesRead\":" << pager->compressed_bytes_read()
+                << ",\"loadedChunks\":[";
+            for (std::size_t i = 0; i < loaded.size(); ++i) {
+                if (i > 0) {
+                    out << ',';
+                }
+                out << loaded[i];
+            }
+            out << "]";
+        }
+        out << "},\"rofs\":{\"count\":" << rofs_entries.size() << ",\"entries\":[";
+        for (std::size_t i = 0; i < rofs_entries.size(); ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            out << eka2l1::web::json_escape(rofs_entries[i]);
+        }
+        out << "]}}";
+        eka2l1::web::g_trace_json_cache = out.str();
+        return eka2l1::web::g_trace_json_cache.c_str();
     }
 }

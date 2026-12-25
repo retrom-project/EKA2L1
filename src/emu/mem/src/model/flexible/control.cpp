@@ -74,6 +74,10 @@ namespace eka2l1::mem::flexible {
     }
 
     void *control_flexible::get_host_pointer(const asid id, const vm_address addr) {
+        if (!ensure_rom_range(addr, 1)) {
+            return nullptr;
+        }
+
         if ((id <= 0) || is_address_all_visible_for_all_processes(addr, mem_map_old_)) {
             // Directory của kernel
             return kern_addr_space_->dir_->get_pointer(addr);
@@ -95,6 +99,10 @@ namespace eka2l1::mem::flexible {
     }
 
     page_info *control_flexible::get_page_info(const asid id, const vm_address addr) {
+        if (!ensure_rom_range(addr, 1)) {
+            return nullptr;
+        }
+
         if ((id <= 0) || is_address_all_visible_for_all_processes(addr, mem_map_old_)) {
             // Directory của kernel
             return kern_addr_space_->dir_->get_page_info(addr);

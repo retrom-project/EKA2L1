@@ -69,42 +69,60 @@ namespace eka2l1::epoc {
         }
     }
 
-    void *desc_base::get_pointer_raw(eka2l1::kernel::process *pr) {
+    void *desc_base::get_pointer_raw(eka2l1::kernel::process *pr, std::size_t elem_size) {
         des_type dtype = get_descriptor_type();
+        void *raw = nullptr;
 
         switch (dtype) {
         case ptr_const: {
+            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_desc<std::uint8_t>));
             ptr_desc<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
-            return des->data.cast<void>().get(pr);
+            raw = des->data.cast<void>().get(pr);
+            break;
         }
 
         case ptr: {
+            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>));
             ptr_des<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
-            return des->data.cast<void>().get(pr);
+            raw = des->data.cast<void>().get(pr);
+            break;
         }
 
         case buf_const: {
             buf_desc<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
-            return &(des->data[0]);
+            raw = &(des->data[0]);
+            break;
         }
 
         case buf: {
             buf_des<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
-            return &(des->data[0]);
+            raw = &(des->data[0]);
+            break;
         }
 
         case ptr_to_buf: {
+            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>));
             ptr_des<std::uint8_t> *pbuf = reinterpret_cast<decltype(pbuf)>(this);
             buf_desc<std::uint8_t> *hbufc = pbuf->data.cast<buf_desc<std::uint8_t>>().get(pr);
-
-            return &(hbufc->data[0]);
+            if (!hbufc) {
+                return nullptr;
+            }
+            raw = &(hbufc->data[0]);
+            break;
         }
 
         default:
             break;
         }
 
-        return nullptr;
+        if (raw && pr) {
+            const std::size_t len = static_cast<std::size_t>(get_length()) * (elem_size ? elem_size : 1);
+            if (len > 0) {
+                ensure_rom_host_range_for_process(pr, raw, len);
+            }
+        }
+
+        return raw;
     }
 
     rw_des_stream::rw_des_stream(epoc::des8 *des, kernel::process *pr)

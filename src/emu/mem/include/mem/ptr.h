@@ -40,6 +40,7 @@ namespace eka2l1 {
     using address = uint32_t;
 
     void *get_raw_pointer(kernel::process *pr, address addr);
+    void ensure_rom_host_range_for_process(kernel::process *pr, const void *host_ptr, std::size_t length);
 
     template <typename T>
     class ptr {

@@ -726,7 +726,23 @@ namespace eka2l1 {
 #endif
     }
 
+    void rpkg_archive::record_entry_access(const std::string &rel_lower) const {
+        if (rel_lower.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(access_trace_mutex_);
+        if (accessed_set_.insert(rel_lower).second) {
+            accessed_order_.push_back(rel_lower);
+        }
+    }
+
+    std::vector<std::string> rpkg_archive::accessed_entries() const {
+        std::lock_guard<std::mutex> lock(access_trace_mutex_);
+        return accessed_order_;
+    }
+
     bool rpkg_archive::resolve_payload_offset(const rpkg_entry_record &rec, std::uint64_t &payload_offset_out) const {
+        record_entry_access(rec.rel_lower);
         if (format_ != rofs_archive_format::pkzip) {
             if (rec.data_offset > file_size_ || rec.data_size > file_size_ - rec.data_offset) {
                 return false;

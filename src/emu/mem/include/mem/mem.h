@@ -76,6 +76,14 @@ namespace eka2l1 {
 
         void *get_real_pointer(const address addr, const mem::asid optional_asid = -1);
 
+        bool ensure_rom_range(const address addr, const std::size_t size) {
+            return impl_ ? impl_->ensure_rom_range(addr, size) : true;
+        }
+
+        bool ensure_rom_host_range(const void *host_ptr, const std::size_t size) {
+            return impl_ ? impl_->ensure_rom_host_range(host_ptr, size) : true;
+        }
+
         bool read(const address addr, void *data, std::uint32_t size);
         bool write(const address addr, void *data, std::uint32_t size);
 

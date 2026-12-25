@@ -339,6 +339,489 @@ namespace eka2l1::loader {
         return target.empty() ? path : host_path(target);
     }
 
+    namespace {
+        std::uint32_t read_u32_le(const std::uint8_t *p) {
+            return static_cast<std::uint32_t>(p[0])
+                | (static_cast<std::uint32_t>(p[1]) << 8)
+                | (static_cast<std::uint32_t>(p[2]) << 16)
+                | (static_cast<std::uint32_t>(p[3]) << 24);
+        }
+
+        std::uint64_t read_u64_le(const std::uint8_t *p) {
+            return static_cast<std::uint64_t>(read_u32_le(p))
+                | (static_cast<std::uint64_t>(read_u32_le(p + 4)) << 32);
+        }
+    }
+
+    paged_rom::~paged_rom() {
+        if (zstream_) {
+            auto *zs = static_cast<z_stream *>(zstream_);
+            inflateEnd(zs);
+            delete zs;
+            zstream_ = nullptr;
+        }
+#if EKA2L1_PLATFORM(WIN32)
+        if (win_file_) {
+            fclose(static_cast<FILE *>(win_file_));
+            win_file_ = nullptr;
+        }
+#else
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    std::size_t paged_rom::read_file_at(const std::uint64_t offset, void *dst, const std::size_t len) {
+        if (len == 0 || offset > file_size_ || len > file_size_ - offset) {
+            return 0;
+        }
+#if EKA2L1_PLATFORM(WIN32)
+        FILE *f = static_cast<FILE *>(win_file_);
+        if (!f || _fseeki64(f, static_cast<__int64>(offset), SEEK_SET) != 0) {
+            return 0;
+        }
+        return fread(dst, 1, len, f);
+#else
+        if (fd_ < 0) {
+            return 0;
+        }
+        std::size_t done = 0;
+        auto *p = static_cast<std::uint8_t *>(dst);
+        while (done < len) {
+            const ssize_t n = ::pread(fd_, p + done, len - done, static_cast<off_t>(offset + done));
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            done += static_cast<std::size_t>(n);
+        }
+        return done;
+#endif
+    }
+
+    std::shared_ptr<paged_rom> paged_rom::open(const host_path &path) {
+        constexpr std::size_t kHeaderBytes = 64;
+        constexpr std::size_t kMinChunkBytes = 4096;
+        constexpr std::size_t kMaxChunkBytes = 256 * 1024;
+        constexpr std::uint64_t kMinRomBytes = 512;
+        constexpr std::uint64_t kMaxRomBytes = 512ULL * 1024ULL * 1024ULL;
+        constexpr std::size_t kMaxMetaRawBytes = 4 * 1024 * 1024;
+        constexpr std::size_t kInitialBlockBytes = 256 * 1024;
+
+        const host_path resolved = resolve_rom_source_path(path);
+        auto inst = std::make_shared<paged_rom>();
+
+#if EKA2L1_PLATFORM(WIN32)
+        FILE *f = common::open_c_file(resolved, "rb");
+        if (!f) {
+            LOG_ERROR(LOADER, "Unable to open seekable ROM {}", resolved);
+            return nullptr;
+        }
+        if (_fseeki64(f, 0, SEEK_END) != 0) {
+            fclose(f);
+            return nullptr;
+        }
+        const __int64 fsz = _ftelli64(f);
+        if (fsz < static_cast<__int64>(kHeaderBytes)) {
+            fclose(f);
+            return nullptr;
+        }
+        inst->win_file_ = f;
+        inst->file_size_ = static_cast<std::uint64_t>(fsz);
+#else
+        const int fd = ::open(resolved.utf8().c_str(), O_RDONLY);
+        if (fd < 0) {
+            LOG_ERROR(LOADER, "Unable to open seekable ROM {}", resolved);
+            return nullptr;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes)) {
+            ::close(fd);
+            return nullptr;
+        }
+        inst->fd_ = fd;
+        inst->file_size_ = static_cast<std::uint64_t>(st.st_size);
+#endif
+
+        const std::size_t init_take = static_cast<std::size_t>(
+            std::min<std::uint64_t>(kInitialBlockBytes, inst->file_size_));
+        std::vector<std::uint8_t> init_buf(init_take);
+        if (inst->read_file_at(0, init_buf.data(), init_take) != init_take) {
+            LOG_ERROR(LOADER, "Failed reading seekable ROM header from {}", resolved);
+            return nullptr;
+        }
+
+        if (std::memcmp(init_buf.data(), SEEKABLE_ROM_MAGIC, 8) != 0) {
+            return nullptr;
+        }
+
+        const std::uint32_t version = read_u32_le(init_buf.data() + 8);
+        const std::uint32_t flags = read_u32_le(init_buf.data() + 12);
+        const std::uint32_t chunk_size = read_u32_le(init_buf.data() + 16);
+        const std::uint32_t chunk_count = read_u32_le(init_buf.data() + 20);
+        const std::uint64_t raw_size = read_u64_le(init_buf.data() + 24);
+        const std::uint32_t rom_base = read_u32_le(init_buf.data() + 32);
+        const std::uint32_t rom_size = read_u32_le(init_buf.data() + 36);
+        const std::uint32_t index_offset = read_u32_le(init_buf.data() + 40);
+        const std::uint32_t meta_offset = read_u32_le(init_buf.data() + 44);
+        const std::uint32_t meta_comp_size = read_u32_le(init_buf.data() + 48);
+        const std::uint32_t meta_raw_size = read_u32_le(init_buf.data() + 52);
+
+        if (version != SEEKABLE_ROM_VERSION || flags != 0) {
+            LOG_ERROR(LOADER, "Unsupported seekable ROM version={} flags={} in {}", version, flags, resolved);
+            return nullptr;
+        }
+        if (chunk_size < kMinChunkBytes || chunk_size > kMaxChunkBytes || (chunk_size & (chunk_size - 1)) != 0) {
+            LOG_ERROR(LOADER, "Invalid seekable ROM chunk size {} in {}", chunk_size, resolved);
+            return nullptr;
+        }
+        if (raw_size < kMinRomBytes || raw_size > kMaxRomBytes) {
+            LOG_ERROR(LOADER, "Invalid seekable ROM raw size {} in {}", raw_size, resolved);
+            return nullptr;
+        }
+        const std::uint64_t expected_chunks = (raw_size + chunk_size - 1) / chunk_size;
+        if (chunk_count == 0 || static_cast<std::uint64_t>(chunk_count) != expected_chunks) {
+            LOG_ERROR(LOADER, "Mismatched seekable ROM chunk count {} vs {} in {}", chunk_count, expected_chunks, resolved);
+            return nullptr;
+        }
+
+        const std::uint64_t index_bytes = static_cast<std::uint64_t>(chunk_count) * 16ULL;
+        if (index_offset < kHeaderBytes || static_cast<std::uint64_t>(index_offset) > inst->file_size_
+            || index_bytes > inst->file_size_ - index_offset) {
+            LOG_ERROR(LOADER, "Seekable ROM index table out of bounds in {}", resolved);
+            return nullptr;
+        }
+
+        auto read_span = [&](const std::uint64_t off, const std::size_t len, std::vector<std::uint8_t> &out) -> bool {
+            out.resize(len);
+            if (len == 0) {
+                return true;
+            }
+            if (off <= init_buf.size() && len <= init_buf.size() - off) {
+                std::memcpy(out.data(), init_buf.data() + off, len);
+                return true;
+            }
+            return inst->read_file_at(off, out.data(), len) == len;
+        };
+
+        std::vector<std::uint8_t> idx_buf;
+        if (!read_span(index_offset, static_cast<std::size_t>(index_bytes), idx_buf)) {
+            LOG_ERROR(LOADER, "Failed reading seekable ROM index table from {}", resolved);
+            return nullptr;
+        }
+
+        std::uint32_t shift = 0;
+        while ((1u << shift) < chunk_size) {
+            ++shift;
+        }
+
+        inst->raw_size_ = raw_size;
+        inst->chunk_size_ = chunk_size;
+        inst->chunk_shift_ = shift;
+        inst->chunk_count_ = chunk_count;
+        inst->rom_base_ = rom_base;
+        inst->rom_size_ = rom_size;
+        inst->chunks_.resize(chunk_count);
+
+        for (std::uint32_t i = 0; i < chunk_count; ++i) {
+            const std::uint8_t *e = idx_buf.data() + static_cast<std::size_t>(i) * 16;
+            seekable_chunk_desc desc;
+            desc.data_offset = read_u64_le(e);
+            desc.comp_size = read_u32_le(e + 8);
+            desc.flags = read_u32_le(e + 12);
+
+            if ((desc.flags & ~3u) != 0) {
+                LOG_ERROR(LOADER, "Seekable ROM chunk {} has invalid flags 0x{:X}", i, desc.flags);
+                return nullptr;
+            }
+            const auto method = static_cast<seekable_chunk_method>(desc.flags & 3u);
+            const std::uint64_t chunk_off = static_cast<std::uint64_t>(i) << shift;
+            const std::size_t raw_len = static_cast<std::size_t>(std::min<std::uint64_t>(chunk_size, raw_size - chunk_off));
+
+            if (method == seekable_chunk_method::zero || method == seekable_chunk_method::fill_ff) {
+                if (desc.comp_size != 0) {
+                    LOG_ERROR(LOADER, "Seekable ROM fill chunk {} has non-zero size {}", i, desc.comp_size);
+                    return nullptr;
+                }
+            } else if (method == seekable_chunk_method::store) {
+                if (desc.comp_size != raw_len || desc.data_offset > inst->file_size_
+                    || desc.comp_size > inst->file_size_ - desc.data_offset) {
+                    LOG_ERROR(LOADER, "Seekable ROM store chunk {} out of bounds", i);
+                    return nullptr;
+                }
+            } else {
+                if (desc.comp_size == 0 || desc.comp_size > chunk_size + 1024
+                    || desc.data_offset > inst->file_size_
+                    || desc.comp_size > inst->file_size_ - desc.data_offset) {
+                    LOG_ERROR(LOADER, "Seekable ROM deflate chunk {} out of bounds", i);
+                    return nullptr;
+                }
+            }
+            inst->chunks_[i] = desc;
+        }
+
+        if (meta_offset != 0) {
+            if (meta_comp_size == 0 || meta_raw_size < 4 || meta_raw_size > kMaxMetaRawBytes
+                || static_cast<std::uint64_t>(meta_offset) > inst->file_size_
+                || meta_comp_size > inst->file_size_ - meta_offset) {
+                LOG_ERROR(LOADER, "Seekable ROM metadata table bounds invalid in {}", resolved);
+                return nullptr;
+            }
+            std::vector<std::uint8_t> meta_comp;
+            if (!read_span(meta_offset, meta_comp_size, meta_comp)) {
+                LOG_ERROR(LOADER, "Failed reading seekable ROM metadata table from {}", resolved);
+                return nullptr;
+            }
+            std::vector<std::uint8_t> meta_raw(meta_raw_size);
+            z_stream mzs{};
+            if (inflateInit2(&mzs, -MAX_WBITS) != Z_OK) {
+                return nullptr;
+            }
+            mzs.next_in = meta_comp.data();
+            mzs.avail_in = static_cast<uInt>(meta_comp.size());
+            mzs.next_out = meta_raw.data();
+            mzs.avail_out = static_cast<uInt>(meta_raw.size());
+            const int zret = inflate(&mzs, Z_FINISH);
+            const std::size_t produced = static_cast<std::size_t>(mzs.total_out);
+            inflateEnd(&mzs);
+            if (zret != Z_STREAM_END || produced != meta_raw_size) {
+                LOG_ERROR(LOADER, "Failed inflating seekable ROM metadata table in {} (zret={})", resolved, zret);
+                return nullptr;
+            }
+            const std::uint32_t entry_count = read_u32_le(meta_raw.data());
+            if (4ULL + static_cast<std::uint64_t>(entry_count) * 24ULL != meta_raw_size) {
+                LOG_ERROR(LOADER, "Seekable ROM metadata entry count mismatch in {}", resolved);
+                return nullptr;
+            }
+            inst->entry_meta_.reserve(entry_count);
+            for (std::uint32_t i = 0; i < entry_count; ++i) {
+                const std::uint8_t *rec = meta_raw.data() + 4 + static_cast<std::size_t>(i) * 24;
+                const address addr_lin = read_u32_le(rec);
+                rom_entry_cached_meta meta;
+                meta.uids[0] = read_u32_le(rec + 4);
+                meta.uids[1] = read_u32_le(rec + 8);
+                meta.uids[2] = read_u32_le(rec + 12);
+                meta.secure_id = read_u32_le(rec + 16);
+                const std::uint32_t mflags = read_u32_le(rec + 20);
+                meta.has_valid_checked_uid = (mflags & 1u) != 0;
+                meta.has_e32_sid = (mflags & 2u) != 0;
+                meta.has_raw_uids = (mflags & 4u) != 0;
+                inst->entry_meta_[addr_lin] = meta;
+            }
+        }
+
+        auto *zs = new z_stream{};
+        if (inflateInit2(zs, -MAX_WBITS) != Z_OK) {
+            delete zs;
+            return nullptr;
+        }
+        inst->zstream_ = zs;
+
+        inst->loaded_words_ = (chunk_count + 63) / 64;
+        inst->loaded_bits_ = std::make_unique<std::atomic<std::uint64_t>[]>(inst->loaded_words_);
+        for (std::size_t i = 0; i < inst->loaded_words_; ++i) {
+            inst->loaded_bits_[i].store(0, std::memory_order_relaxed);
+        }
+
+        return inst;
+    }
+
+    bool paged_rom::materialize_chunk_locked(const std::uint32_t chunk_idx, std::uint8_t *dst) {
+        const seekable_chunk_desc &desc = chunks_[chunk_idx];
+        const std::uint64_t chunk_off = static_cast<std::uint64_t>(chunk_idx) << chunk_shift_;
+        const std::size_t raw_len = static_cast<std::size_t>(
+            std::min<std::uint64_t>(chunk_size_, raw_size_ - chunk_off));
+        const auto method = static_cast<seekable_chunk_method>(desc.flags & 3u);
+
+        if (method == seekable_chunk_method::zero) {
+            std::memset(dst, 0, raw_len);
+            return true;
+        }
+        if (method == seekable_chunk_method::fill_ff) {
+            std::memset(dst, 0xFF, raw_len);
+            return true;
+        }
+        if (method == seekable_chunk_method::store) {
+            if (read_file_at(desc.data_offset, dst, raw_len) != raw_len) {
+                LOG_ERROR(LOADER, "Failed reading stored ROM chunk {}", chunk_idx);
+                return false;
+            }
+            compressed_bytes_read_.fetch_add(raw_len, std::memory_order_relaxed);
+            return true;
+        }
+
+        if (comp_scratch_.size() < desc.comp_size) {
+            comp_scratch_.resize(desc.comp_size);
+        }
+        if (read_file_at(desc.data_offset, comp_scratch_.data(), desc.comp_size) != desc.comp_size) {
+            LOG_ERROR(LOADER, "Failed reading compressed ROM chunk {}", chunk_idx);
+            return false;
+        }
+        compressed_bytes_read_.fetch_add(desc.comp_size, std::memory_order_relaxed);
+
+        auto *zs = static_cast<z_stream *>(zstream_);
+        if (!zs || inflateReset(zs) != Z_OK) {
+            LOG_ERROR(LOADER, "Failed resetting inflate stream for ROM chunk {}", chunk_idx);
+            return false;
+        }
+        zs->next_in = comp_scratch_.data();
+        zs->avail_in = static_cast<uInt>(desc.comp_size);
+        zs->next_out = dst;
+        zs->avail_out = static_cast<uInt>(raw_len);
+        const int zret = inflate(zs, Z_FINISH);
+        if (zret != Z_STREAM_END || static_cast<std::size_t>(zs->total_out) != raw_len) {
+            LOG_ERROR(LOADER, "Failed inflating ROM chunk {} (zret={}, out={}/{})",
+                chunk_idx, zret, static_cast<std::size_t>(zs->total_out), raw_len);
+            return false;
+        }
+        return true;
+    }
+
+    void paged_rom::bind_target(std::uint8_t *target_buf, const std::size_t target_size) {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        target_buf_ = target_buf;
+        target_size_ = target_size;
+        scratch_chunk_idx_ = 0xFFFFFFFFu;
+        scratch_chunk_buf_.clear();
+        for (std::size_t i = 0; i < loaded_words_; ++i) {
+            loaded_bits_[i].store(0, std::memory_order_relaxed);
+        }
+        chunks_loaded_.store(0, std::memory_order_relaxed);
+    }
+
+    void paged_rom::unbind_target() {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        target_buf_ = nullptr;
+        target_size_ = 0;
+    }
+
+    bool paged_rom::ensure_chunks(const std::uint32_t first_chunk, const std::uint32_t last_chunk) {
+        if (first_chunk > last_chunk || last_chunk >= chunk_count_) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        if (!target_buf_ || target_size_ < raw_size_) {
+            return false;
+        }
+        for (std::uint32_t ci = first_chunk; ci <= last_chunk; ++ci) {
+            const std::uint64_t mask = 1ULL << (ci & 63);
+            if ((loaded_bits_[ci >> 6].load(std::memory_order_relaxed) & mask) != 0) {
+                continue;
+            }
+            std::uint8_t *dst = target_buf_ + (static_cast<std::size_t>(ci) << chunk_shift_);
+            if (!materialize_chunk_locked(ci, dst)) {
+                return false;
+            }
+            loaded_bits_[ci >> 6].fetch_or(mask, std::memory_order_release);
+            chunks_loaded_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    bool paged_rom::read_at(const std::uint64_t offset, void *dst, const std::size_t len) {
+        if (len == 0) {
+            return true;
+        }
+        if (offset > raw_size_ || len > raw_size_ - offset) {
+            return false;
+        }
+        const std::uint32_t first_chunk = static_cast<std::uint32_t>(offset >> chunk_shift_);
+        const std::uint32_t last_chunk = static_cast<std::uint32_t>((offset + len - 1) >> chunk_shift_);
+
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        if (target_buf_ && target_size_ >= raw_size_) {
+            for (std::uint32_t ci = first_chunk; ci <= last_chunk; ++ci) {
+                const std::uint64_t mask = 1ULL << (ci & 63);
+                if ((loaded_bits_[ci >> 6].load(std::memory_order_relaxed) & mask) != 0) {
+                    continue;
+                }
+                std::uint8_t *cdst = target_buf_ + (static_cast<std::size_t>(ci) << chunk_shift_);
+                if (!materialize_chunk_locked(ci, cdst)) {
+                    return false;
+                }
+                loaded_bits_[ci >> 6].fetch_or(mask, std::memory_order_release);
+                chunks_loaded_.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::memcpy(dst, target_buf_ + offset, len);
+            return true;
+        }
+
+        if (scratch_chunk_buf_.size() < chunk_size_) {
+            scratch_chunk_buf_.resize(chunk_size_);
+        }
+        auto *out = static_cast<std::uint8_t *>(dst);
+        std::size_t copied = 0;
+        for (std::uint32_t ci = first_chunk; ci <= last_chunk; ++ci) {
+            if (scratch_chunk_idx_ != ci) {
+                if (!materialize_chunk_locked(ci, scratch_chunk_buf_.data())) {
+                    scratch_chunk_idx_ = 0xFFFFFFFFu;
+                    return false;
+                }
+                scratch_chunk_idx_ = ci;
+            }
+            const std::uint64_t chunk_start = static_cast<std::uint64_t>(ci) << chunk_shift_;
+            const std::size_t in_chunk_off = (ci == first_chunk) ? static_cast<std::size_t>(offset - chunk_start) : 0;
+            const std::size_t chunk_raw_len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(chunk_size_, raw_size_ - chunk_start));
+            const std::size_t take = std::min<std::size_t>(len - copied, chunk_raw_len - in_chunk_off);
+            std::memcpy(out + copied, scratch_chunk_buf_.data() + in_chunk_off, take);
+            copied += take;
+        }
+        return true;
+    }
+
+    std::vector<std::uint32_t> paged_rom::loaded_chunk_indices() const {
+        std::vector<std::uint32_t> out;
+        out.reserve(chunks_loaded_.load(std::memory_order_relaxed));
+        for (std::uint32_t ci = 0; ci < chunk_count_; ++ci) {
+            if ((loaded_bits_[ci >> 6].load(std::memory_order_acquire) & (1ULL << (ci & 63))) != 0) {
+                out.push_back(ci);
+            }
+        }
+        return out;
+    }
+
+    std::optional<rom> load_rom_from_pager(paged_rom *pager) {
+        if (!pager) {
+            return std::nullopt;
+        }
+        paged_rom_stream stream(pager);
+        auto res = load_rom(reinterpret_cast<common::ro_stream *>(&stream));
+        if (res.has_value()) {
+            res->entry_meta = pager->entry_meta();
+        }
+        return res;
+    }
+
+    bool is_seekable_rom_file(const host_path &path) {
+        const host_path resolved = resolve_rom_source_path(path);
+        std::uint8_t magic[8]{};
+#if EKA2L1_PLATFORM(WIN32)
+        FILE *f = common::open_c_file(resolved, "rb");
+        if (!f) {
+            return false;
+        }
+        const bool ok = fread(magic, 1, 8, f) == 8;
+        fclose(f);
+        return ok && std::memcmp(magic, SEEKABLE_ROM_MAGIC, 8) == 0;
+#else
+        const int fd = ::open(resolved.utf8().c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        const ssize_t n = ::pread(fd, magic, 8, 0);
+        ::close(fd);
+        return n == 8 && std::memcmp(magic, SEEKABLE_ROM_MAGIC, 8) == 0;
+#endif
+    }
+
     bool is_gzip_file(const host_path &path) {
         const host_path resolved = resolve_rom_source_path(path);
         std::uint8_t magic[2]{};
@@ -433,6 +916,34 @@ namespace eka2l1::loader {
         if (first_got < 2) {
             close_handle();
             return false;
+        }
+
+        const bool is_seekable = (first_got >= 8 && std::memcmp(in_buf.data(), SEEKABLE_ROM_MAGIC, 8) == 0);
+        if (is_seekable) {
+            close_handle();
+            auto pager = paged_rom::open(resolved);
+            if (!pager) {
+                return false;
+            }
+            const std::size_t total = static_cast<std::size_t>(pager->raw_size());
+            void *buf = common::map_memory(total);
+            if (!buf || !common::commit(buf, total, prot_read_write)) {
+                if (buf) {
+                    common::unmap_memory(buf, total);
+                }
+                return false;
+            }
+            pager->bind_target(static_cast<std::uint8_t *>(buf), total);
+            const bool ok = pager->ensure_chunks(0, pager->chunk_count() - 1);
+            pager->unbind_target();
+            if (!ok) {
+                common::unmap_memory(buf, total);
+                return false;
+            }
+            out_buf = buf;
+            out_size = total;
+            out_cap = total;
+            return true;
         }
 
         const bool is_gzip = (in_buf[0] == 0x1F && in_buf[1] == 0x8B);

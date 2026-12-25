@@ -302,7 +302,17 @@ namespace eka2l1::hle {
         const address source_ptr = source_seg->lookup(nullptr, source_export);
         const address dest_ptr = dest_seg->lookup(nullptr, dest_export);
 
-        std::uint8_t *dest_ptr_host = reinterpret_cast<std::uint8_t *>(mem->get_real_pointer(dest_ptr & ~1));
+        const address dest_addr = dest_ptr & ~1;
+        const std::size_t trampoline_size = (dest_ptr & 1)
+            ? (sizeof(THUMB_TRAMPOLINE_ASM) + sizeof(std::uint32_t) - ((dest_addr & 3) == 0 ? 2 : 0))
+            : (sizeof(ARM_TRAMPOLINE_ASM) + sizeof(std::uint32_t));
+
+        if (!mem->ensure_rom_range(dest_addr, trampoline_size)) {
+            LOG_WARN(KERNEL, "Unable to page in ROM export {} of {}", source_export, source_seg->name());
+            return;
+        }
+
+        std::uint8_t *dest_ptr_host = reinterpret_cast<std::uint8_t *>(mem->get_real_pointer(dest_addr));
 
         if (!dest_ptr_host) {
             LOG_WARN(KERNEL, "Unable to patch export {} of {} due to export not exist", source_export, source_seg->name());
@@ -312,12 +322,6 @@ namespace eka2l1::hle {
         // For some functions that is too small (bx lr etc...) That can't fit the trampoline, use an SVC call and then lookup
         // the PC
         bool resolve_to_trampoline_map = false;
-
-        // Quick check if the size is overlapped
-        const address dest_addr = dest_ptr & ~1;
-        const std::size_t trampoline_size = (dest_ptr & 1)
-            ? (sizeof(THUMB_TRAMPOLINE_ASM) + sizeof(std::uint32_t) - ((dest_addr & 3) == 0 ? 2 : 0))
-            : (sizeof(ARM_TRAMPOLINE_ASM) + sizeof(std::uint32_t));
 
         std::vector<std::uint32_t> export_tables = dest_seg->get_export_table_raw();
         auto will_current_export_resolve_to_trampoline_map = [&](const std::size_t index) -> bool {
@@ -772,9 +776,11 @@ namespace eka2l1::hle {
             original_uid3 = image->header.uid3;
 
             if (replacement->qt_plugin_) {
-                const char *code = reinterpret_cast<const char *>(mem_->get_real_pointer(image->header.code_address));
-                if (code) {
-                    host_qt = find_qt_plugin_verification(code, image->header.code_size);
+                if (mem_->ensure_rom_range(image->header.code_address, image->header.code_size)) {
+                    const char *code = reinterpret_cast<const char *>(mem_->get_real_pointer(image->header.code_address));
+                    if (code) {
+                        host_qt = find_qt_plugin_verification(code, image->header.code_size);
+                    }
                 }
             }
         }
@@ -970,6 +976,9 @@ namespace eka2l1::hle {
         info.sinfo.vendor_id = romimg.header.sec_info.vendor_id;
         info.sinfo.secure_id = romimg.header.sec_info.secure_id;
         info.exception_descriptor = romimg.header.exception_des;
+        if (romimg.header.data_size > 0) {
+            mem_->ensure_rom_range(romimg.header.data_address, romimg.header.data_size);
+        }
         info.constant_data = reinterpret_cast<std::uint8_t *>(mem_->get_real_pointer(romimg.header.data_address));
 
         const std::string seg_name = (path.empty()) ? "codeseg" :
@@ -991,7 +1000,13 @@ namespace eka2l1::hle {
         std::function<void(loader::rom_image_header *, codeseg_ptr)> dig_dependencies;
         dig_dependencies = [&](loader::rom_image_header *header, codeseg_ptr acs) {
             if (header->dll_ref_table_address != 0) {
+                mem_->ensure_rom_range(header->dll_ref_table_address, 4);
                 dll_ref_table *ref_table = eka2l1::ptr<dll_ref_table>(header->dll_ref_table_address).get(mem_);
+                if (!ref_table) {
+                    return;
+                }
+                const std::size_t ref_table_bytes = 4 + static_cast<std::size_t>(ref_table->num_entries) * (kern_->is_eka1() ? 8 : 4);
+                mem_->ensure_rom_range(header->dll_ref_table_address, ref_table_bytes);
 
                 for (std::uint16_t i = 0; i < ref_table->num_entries; i++) {
                     loader::rom_image_header *ref_header = nullptr;
@@ -1003,6 +1018,7 @@ namespace eka2l1::hle {
                         // another address to that entry point's DLL ref table. Each is 4 bytes
                         entry_point = ref_table->rom_img_headers_ref[i * 2];
                     } else {
+                        mem_->ensure_rom_range(ref_table->rom_img_headers_ref[i], sizeof(loader::rom_image_header));
                         ref_header = eka2l1::ptr<loader::rom_image_header>(ref_table->rom_img_headers_ref[i])
                                          .get(mem_);
 
@@ -1022,9 +1038,13 @@ namespace eka2l1::hle {
                             // Look for entry point word, from there trace back to the ROM image header
                             // Align down entry point address to word size
                             entry_point = common::align(entry_point, 4, 0);
+                            static constexpr std::uint32_t MAX_BACK_TRACE = 100;
+                            const address back_start = (entry_point > MAX_BACK_TRACE * 2 * sizeof(address))
+                                ? (entry_point - MAX_BACK_TRACE * 2 * sizeof(address))
+                                : 0;
+                            mem_->ensure_rom_range(back_start, (entry_point - back_start) + sizeof(address));
                             address *the_word = eka2l1::ptr<address>(entry_point).get(mem_);
 
-                            static constexpr std::uint32_t MAX_BACK_TRACE = 100;
                             std::uint32_t traced = 0;
 
                             while (traced < MAX_BACK_TRACE) {
@@ -1055,6 +1075,7 @@ namespace eka2l1::hle {
                         }
 
                         if (romimg_addr != 0) {
+                            mem_->ensure_rom_range(romimg_addr, sizeof(loader::rom_image_header));
                             // TODO: Supply right size. The loader doesn't care about size right now
                             common::ro_buf_stream buf_stream(eka2l1::ptr<std::uint8_t>(romimg_addr).get(mem_), 0xFFFF);
 
@@ -1241,6 +1262,7 @@ namespace eka2l1::hle {
             return;
         }
 
+        mem_->ensure_rom_range(wait_func & ~1, MAX_PROLOGUE_HALFWORDS * sizeof(std::uint16_t));
         const std::uint16_t *code = reinterpret_cast<const std::uint16_t *>(mem_->get_real_pointer(wait_func & ~1));
         if (!code) {
             return;

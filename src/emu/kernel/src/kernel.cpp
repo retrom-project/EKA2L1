@@ -1627,7 +1627,62 @@ namespace eka2l1 {
         return true;
     }
 
+    bool kernel_system::map_rom_paged(const mem::vm_address addr, std::shared_ptr<loader::paged_rom> pager) {
+        if (!pager || pager->raw_size() == 0) {
+            return false;
+        }
+
+        unmap_rom();
+
+        const std::size_t rom_size = static_cast<std::size_t>(pager->raw_size());
+        mem::vm_address chunk_base = addr;
+        std::size_t rebase_offset = 0;
+
+        if (mem_->get_model_type() == mem::mem_model_type::multiple) {
+            chunk_base = addr & ~mem_->get_control()->chunk_mask_;
+            rebase_offset = addr - chunk_base;
+        }
+
+        rom_map_size_ = rebase_offset + rom_size;
+        rom_map_ = common::map_memory(rom_map_size_);
+        if (!rom_map_ || !common::commit(rom_map_, rom_map_size_, prot_read_write)) {
+            unmap_rom();
+            return false;
+        }
+
+        auto *rom_host_base = static_cast<std::uint8_t *>(rom_map_) + rebase_offset;
+        pager->bind_target(rom_host_base, rom_size);
+        rom_pager_ = pager;
+        mem_->get_control()->set_rom_pager(addr, rom_host_base, rom_size, pager->chunk_shift(),
+            pager->loaded_bits(), pager->chunk_count(), pager);
+
+        LOG_TRACE(KERNEL, "Demand-paged ROM mapped to address: 0x{:x} ({} chunks of {} bytes)",
+            reinterpret_cast<std::uint64_t>(rom_map_), pager->chunk_count(), pager->chunk_size());
+
+        const std::size_t chunk_size = rebase_offset + rom_size;
+
+        kernel::chunk *rom_chunk = create<kernel::chunk>(mem_, nullptr, "ROM", 0,
+            static_cast<address>(chunk_size), chunk_size, prot_read_write_exec, kernel::chunk_type::normal,
+            kernel::chunk_access::rom, kernel::chunk_attrib::none, 0x00, false, chunk_base, rom_map_);
+
+        if (!rom_chunk) {
+            LOG_ERROR(KERNEL, "Can't create demand-paged ROM chunk!");
+            unmap_rom();
+            return false;
+        }
+
+        return true;
+    }
+
     void kernel_system::unmap_rom() {
+        if (mem_ && mem_->get_control()) {
+            mem_->get_control()->clear_rom_pager();
+        }
+        if (rom_pager_) {
+            rom_pager_->unbind_target();
+            rom_pager_.reset();
+        }
+
         if (rom_map_) {
             if (rom_map_size_) {
                 common::unmap_memory(rom_map_, rom_map_size_);
