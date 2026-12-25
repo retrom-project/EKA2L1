@@ -1706,6 +1706,20 @@ namespace eka2l1 {
 
                 current_mode_str = std::to_string(total_mode);
 
+                const std::string twip_width_key = "SCR_TWIP_WIDTH" + current_mode_str;
+                const std::string twip_height_key = "SCR_TWIP_HEIGHT" + current_mode_str;
+                auto mode_twip_width = screen_node->get_as<common::ini_section>()->find(twip_width_key.c_str());
+                auto mode_twip_height = screen_node->get_as<common::ini_section>()->find(twip_height_key.c_str());
+                if (mode_twip_width && mode_twip_height) {
+                    std::uint32_t tw = 0;
+                    std::uint32_t th = 0;
+                    mode_twip_width->get_as<common::ini_pair>()->get(&tw, 1, 0);
+                    mode_twip_height->get_as<common::ini_pair>()->get(&th, 1, 0);
+                    if ((tw > 0) && (th > 0)) {
+                        scr_mode.twips_size = { static_cast<int>(tw), static_cast<int>(th) };
+                    }
+                }
+
                 scr_mode.disp_mode = scr_mode_global;
                 const std::string display_mode_key = "SCR_WINDOWMODE" + current_mode_str;
                 auto display_mode_node = screen_node->get_as<common::ini_section>()->find(display_mode_key.c_str());

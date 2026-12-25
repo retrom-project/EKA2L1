@@ -419,7 +419,7 @@ namespace eka2l1 {
 
         service::normal_object_container font_obj_container; ///< Specifically storing fonts
 
-        eka2l1::vec2 pixel_size_in_twips;
+        eka2l1::vec2 pixel_size_in_twips{ 0, 0 };
         epoc::glyph_bitmap_type default_glyph_bitmap_type;
 
     protected:

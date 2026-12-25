@@ -32,6 +32,7 @@ namespace eka2l1::epoc {
             int mode_number;
 
             eka2l1::vec2 size;
+            eka2l1::vec2 twips_size{ 0, 0 };
             int rotation;
 
             std::string style;
@@ -40,6 +41,13 @@ namespace eka2l1::epoc {
 
             // False for an index a sparse NUMSCREENMODES table leaves out; it then mirrors the first defined mode.
             bool defined = true;
+
+            eka2l1::vec2 effective_twips_size(const epocver ver) const {
+                if ((twips_size.x > 0) && (twips_size.y > 0)) {
+                    return twips_size;
+                }
+                return size * epoc::get_approximate_pixel_to_twips_mul(ver);
+            }
         };
 
         struct hardware_state {

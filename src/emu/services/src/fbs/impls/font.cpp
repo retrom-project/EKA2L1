@@ -24,6 +24,10 @@
 #include <common/path_types.h>
 #include <services/fbs/fbs.h>
 #include <services/fbs/linked_font_config.h>
+#include <services/window/screen.h>
+#include <services/window/window.h>
+
+#include <cmath>
 
 #include <common/buffer.h>
 #include <common/cvt.h>
@@ -37,6 +41,8 @@
 #include <vfs/vfs.h>
 
 #include <utils/err.h>
+
+#include <zlib.h>
 
 namespace eka2l1::epoc {
     void open_font_glyph_offset_array::init(fbscli *cli, const std::int32_t count) {
@@ -403,6 +409,33 @@ namespace eka2l1 {
         style.flags = 0;
     }
 
+    static float get_vertical_twips_per_pixel(fbs_server *serv) {
+        if (auto *sys = serv->get_system()) {
+            if (auto *kern = sys->get_kernel_system()) {
+                if (auto *winserv = reinterpret_cast<window_server *>(
+                        kern->get_by_name<service::server>(
+                            get_winserv_name_by_epocver(kern->get_epoc_version())))) {
+                    epoc::screen *scr = winserv->get_current_focus_screen();
+                    if (!scr) {
+                        scr = winserv->get_screen(0);
+                    }
+                    if (scr) {
+                        const epoc::config::screen_mode &mode = scr->current_mode();
+                        if ((mode.size.y > 0) && (mode.twips_size.y > 0)) {
+                            const float ratio = static_cast<float>(mode.twips_size.y) / static_cast<float>(mode.size.y);
+                            if ((ratio >= 1.0f) && (ratio <= 64.0f)) {
+                                return ratio;
+                            }
+                        }
+                    }
+                }
+            }
+            return static_cast<float>(epoc::get_approximate_pixel_to_twips_mul(sys->get_symbian_version_use()));
+        }
+
+        return 15.0f;
+    }
+
     /**
      * \brief Fill bitmap font's spec in twips with given client spec and adjusted height.
      * \param target_spec         The bitmap font's spec to fill.
@@ -411,9 +444,9 @@ namespace eka2l1 {
      * \param adapter             The adapter for the target bitmap font that we will fill the spec.
      */
     static void do_fill_bitmap_font_spec(epoc::font_spec_base &target_spec, epoc::font_spec_base &given_spec,
-        std::int16_t adjusted_height, epoc::adapter::font_file_adapter_base *adapter) {
-        // TODO: Proper conversion through physical screen size
-        target_spec.height = adjusted_height * 15;
+        std::int16_t adjusted_height, epoc::adapter::font_file_adapter_base *adapter, const float twips_per_pixel) {
+        (void)given_spec;
+        target_spec.height = static_cast<std::int32_t>(std::lround(static_cast<float>(adjusted_height) * twips_per_pixel));
 
         // Set bitmap type that we gonna output
         static_cast<epoc::font_spec_v1 &>(target_spec).style.reset_flags();
@@ -441,11 +474,11 @@ namespace eka2l1 {
             return;
         }
 
-        const epocver ver_sym = ctx->sys->get_symbian_version_use();
+        const float twips_per_px = get_vertical_twips_per_pixel(serv);
 
         support.value() = *support_stored;
-        support->min_height_in_twips_ *= epoc::get_approximate_pixel_to_twips_mul(ver_sym);
-        support->max_height_in_twips_ *= epoc::get_approximate_pixel_to_twips_mul(ver_sym);
+        support->min_height_in_twips_ = static_cast<std::int32_t>(std::lround(static_cast<float>(support->min_height_in_twips_) * twips_per_px));
+        support->max_height_in_twips_ = static_cast<std::int32_t>(std::lround(static_cast<float>(support->max_height_in_twips_) * twips_per_px));
 
         ctx->write_data_to_descriptor_argument(1, support.value());
         ctx->complete(epoc::error_none);
@@ -470,7 +503,8 @@ namespace eka2l1 {
         bmpfont->vtable = serv->fntstr_seg->relocate(font_user, serv->bmp_font_vtab.ptr_address());
         calculate_algorithic_style(bmpfont->algorithic_style, spec);
 
-        do_fill_bitmap_font_spec(bmpfont->spec_in_twips, spec, info.metrics.design_height, info.adapter);
+        do_fill_bitmap_font_spec(bmpfont->spec_in_twips, spec, info.metrics.design_height, info.adapter,
+            get_vertical_twips_per_pixel(serv));
 
         static constexpr std::uint16_t MAX_TF_NAME = 24;
         bmpfont->spec_in_twips.tf.name.assign(nullptr, info.face_attrib.fam_name.to_std_string(nullptr));
@@ -605,10 +639,11 @@ namespace eka2l1 {
         const bool is_design_height = (serv->kern->is_eka1() || (!size_info.has_value()) || (ctx->msg->function == fbs_nearest_font_design_height_in_twips) || (ctx->msg->function == fbs_nearest_font_design_height_in_pixels));
 
         if (is_twips) {
-            spec.height = static_cast<std::int32_t>(static_cast<float>(spec.height) / epoc::get_approximate_pixel_to_twips_mul(serv->kern->get_epoc_version()));
+            const float twips_per_px = get_vertical_twips_per_pixel(serv);
+            spec.height = static_cast<std::int32_t>(std::lround(static_cast<float>(spec.height) / twips_per_px));
             // EKA1 font requests do not carry the max-height/device-size descriptor in slot 2.
             if (size_info) {
-                size_info->x = static_cast<std::int32_t>(static_cast<float>(size_info->x) / epoc::get_approximate_pixel_to_twips_mul(serv->kern->get_epoc_version()));
+                size_info->x = static_cast<std::int32_t>(std::lround(static_cast<float>(size_info->x) / twips_per_px));
             }
         }
 
@@ -743,8 +778,8 @@ namespace eka2l1 {
             return;
         }
 
-        const std::int32_t twips_height = static_cast<std::int32_t>(font->of_info.metrics.max_height *
-            epoc::get_approximate_pixel_to_twips_mul(serv->kern->get_epoc_version()));
+        const std::int32_t twips_height = static_cast<std::int32_t>(std::lround(
+            static_cast<float>(font->of_info.metrics.max_height) * get_vertical_twips_per_pixel(serv)));
 
         ctx->write_data_to_descriptor_argument<std::int32_t>(1, twips_height);
         ctx->complete(epoc::error_none);
@@ -1157,6 +1192,57 @@ namespace eka2l1 {
         }
     }
 
+    static bool inflate_gzip_font(const std::vector<std::uint8_t> &src, std::vector<std::uint8_t> &dst) {
+        static constexpr std::size_t MAX_INFLATED_FONT_BYTES = 32 * 1024 * 1024;
+        static constexpr std::size_t CHUNK_BYTES = 64 * 1024;
+
+        z_stream zs{};
+        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+            return false;
+        }
+
+        zs.next_in = const_cast<Bytef *>(reinterpret_cast<const Bytef *>(src.data()));
+        zs.avail_in = static_cast<uInt>(src.size());
+
+        dst.clear();
+        std::size_t reserve_hint = src.size() * 2;
+        if (src.size() >= 4) {
+            const std::uint32_t isize = static_cast<std::uint32_t>(src[src.size() - 4])
+                | (static_cast<std::uint32_t>(src[src.size() - 3]) << 8)
+                | (static_cast<std::uint32_t>(src[src.size() - 2]) << 16)
+                | (static_cast<std::uint32_t>(src[src.size() - 1]) << 24);
+            if ((isize > 0) && (isize <= MAX_INFLATED_FONT_BYTES)) {
+                reserve_hint = isize;
+            }
+        }
+        dst.reserve(common::min<std::size_t>(reserve_hint, MAX_INFLATED_FONT_BYTES));
+
+        std::uint8_t chunk[CHUNK_BYTES];
+        int ret = Z_OK;
+        while (ret == Z_OK) {
+            zs.next_out = chunk;
+            zs.avail_out = static_cast<uInt>(sizeof(chunk));
+            ret = inflate(&zs, Z_NO_FLUSH);
+            if ((ret != Z_OK) && (ret != Z_STREAM_END)) {
+                inflateEnd(&zs);
+                dst.clear();
+                return false;
+            }
+
+            const std::size_t produced = sizeof(chunk) - zs.avail_out;
+            if (produced > (MAX_INFLATED_FONT_BYTES - dst.size())) {
+                inflateEnd(&zs);
+                dst.clear();
+                return false;
+            }
+
+            dst.insert(dst.end(), chunk, chunk + produced);
+        }
+
+        inflateEnd(&zs);
+        return (ret == Z_STREAM_END) && !dst.empty();
+    }
+
     // The name only picks the adapter, so it can be a guest or a host path.
     bool fbs_server::add_font(common::ro_stream &stream, const std::string &name, const bool user_font) {
         std::vector<std::uint8_t> buf(static_cast<std::size_t>(stream.size()));
@@ -1166,7 +1252,20 @@ namespace eka2l1 {
             return false;
         }
 
-        const auto extension = common::lowercase_string(eka2l1::path_extension(name));
+        std::string effective_name = name;
+        if ((buf.size() >= 2) && (buf[0] == 0x1F) && (buf[1] == 0x8B)) {
+            std::vector<std::uint8_t> inflated;
+            if (!inflate_gzip_font(buf, inflated)) {
+                LOG_ERROR(SERVICE_FBS, "Unable to decompress gzipped font file {}", name);
+                return false;
+            }
+            buf = std::move(inflated);
+            if (common::lowercase_string(eka2l1::path_extension(effective_name)) == ".gz") {
+                effective_name.resize(effective_name.size() - 3);
+            }
+        }
+
+        const auto extension = common::lowercase_string(eka2l1::path_extension(effective_name));
 
         if (extension == ".ttf") {
             return persistent_font_store.add_fonts(buf, epoc::adapter::font_file_adapter_kind::freetype, user_font);
@@ -1205,30 +1304,42 @@ namespace eka2l1 {
         return true;
     }
 
-    // Fonts the user imported through a frontend. They live in <storage>/fonts,
-    // outside the guest drives, so one import serves every installed device and
-    // survives a device being reinstalled (which rewrites its Z drive).
+    // Fonts the user imported through a frontend, plus any bundled fallback
+    // fonts shipped in the runtime resource bundle. They live outside the guest
+    // drives, so they serve every installed device and survive a device being
+    // reinstalled (which rewrites its Z drive). User-imported fonts in
+    // <storage>/fonts are loaded before bundled fallback fonts so explicit user
+    // overrides take precedence during glyph lookup.
     void fbs_server::load_custom_fonts(const host_path &storage) {
-        const host_path fonts_folder_path = eka2l1::add_path(storage, "fonts");
-        auto folder = common::make_directory_iterator(eka2l1::host_path{fonts_folder_path}, "");
+        const auto load_from_host_dir = [this](const host_path &fonts_folder_path) {
+            auto folder = common::make_directory_iterator(eka2l1::host_path{fonts_folder_path}, "");
 
-        if (!folder || !folder->is_valid()) {
-            return;
-        }
-
-        common::dir_entry entry;
-
-        while (folder->next_entry(entry) >= 0) {
-            if ((entry.name == ".") || (entry.name == "..")) {
-                continue;
+            if (!folder || !folder->is_valid()) {
+                return;
             }
 
-            const host_path font_path = eka2l1::add_path(fonts_folder_path, entry.name);
-            common::ro_std_file_stream stream(font_path, true);
+            common::dir_entry entry;
 
-            if (stream.valid() && add_font(stream, entry.name.utf8(), true)) {
-                LOG_TRACE(SERVICE_FBS, "Loaded custom font {}", font_path);
+            while (folder->next_entry(entry) >= 0) {
+                if ((entry.name == ".") || (entry.name == "..")) {
+                    continue;
+                }
+
+                const host_path font_path = eka2l1::add_path(fonts_folder_path, entry.name);
+                common::ro_std_file_stream stream(font_path, true);
+
+                if (stream.valid() && add_font(stream, entry.name.utf8(), true)) {
+                    LOG_TRACE(SERVICE_FBS, "Loaded custom font {}", font_path);
+                }
             }
+        };
+
+        const host_path user_fonts_path = eka2l1::add_path(storage, "fonts");
+        load_from_host_dir(user_fonts_path);
+
+        const host_path bundled_fonts_path = eka2l1::runtime_resource_path(host_path("resources/fonts"));
+        if (bundled_fonts_path != user_fonts_path) {
+            load_from_host_dir(bundled_fonts_path);
         }
     }
 
