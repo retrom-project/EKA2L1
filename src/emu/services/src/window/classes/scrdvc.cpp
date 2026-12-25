@@ -137,7 +137,7 @@ namespace eka2l1::epoc {
         if (bonus_the_twips) {
             pixel_twips_and_rot data;
             data.pixel_size = scr_mode->size;
-            data.twips_size = scr_mode->size * epoc::get_approximate_pixel_to_twips_mul(ctx.sys->get_symbian_version_use());
+            data.twips_size = scr_mode->effective_twips_size(ctx.sys->get_symbian_version_use());
             data.orientation = number_to_orientation(scr_mode->rotation);
 
             ctx.write_data_to_descriptor_argument(reply_slot, data);
@@ -158,7 +158,7 @@ namespace eka2l1::epoc {
         if (twips) {
             pixel_twips_and_rot data;
             data.pixel_size = mode.size;
-            data.twips_size = mode.size * epoc::get_approximate_pixel_to_twips_mul(ctx.sys->get_symbian_version_use());
+            data.twips_size = mode.effective_twips_size(ctx.sys->get_symbian_version_use());
             data.orientation = number_to_orientation(mode.rotation);
 
             ctx.write_data_to_descriptor_argument<pixel_twips_and_rot>(reply_slot, data);
@@ -258,7 +258,7 @@ namespace eka2l1::epoc {
                 break;
             }
 
-            eka2l1::vec2 screen_size = mode->size * epoc::get_approximate_pixel_to_twips_mul(ctx.sys->get_symbian_version_use());
+            eka2l1::vec2 screen_size = mode->effective_twips_size(ctx.sys->get_symbian_version_use());
             ctx.write_data_to_descriptor_argument<eka2l1::vec2>(reply_slot, screen_size);
             ctx.complete(0);
 
@@ -356,7 +356,7 @@ namespace eka2l1::epoc {
                 number_to_orientation(mode.rotation),
                 eka2l1::vec2(0, 0),
                 mode.size,
-                mode.size * epoc::get_approximate_pixel_to_twips_mul(ctx.sys->get_symbian_version_use()),
+                mode.effective_twips_size(ctx.sys->get_symbian_version_use()),
                 alternative_rotations,
                 eka2l1::rect(eka2l1::vec2(0, 0), mode.size),
                 eka2l1::vec2(1, 1),

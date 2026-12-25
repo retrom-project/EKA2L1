@@ -186,6 +186,7 @@ async function main() {
         scdvDll: api.hasFile("/patch/scdv_general.dll"),
         panicBlacklist: api.hasFile("/compat/panicBlackList.json"),
         panicJson: api.hasFile("/panic.json"),
+        cjkFallbackFont: api.hasFile("/resources/fonts/DroidSansFallbackFull.ttf.gz"),
       };
       return {
         crossOriginIsolated: window.crossOriginIsolated,

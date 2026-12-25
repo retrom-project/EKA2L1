@@ -6,6 +6,8 @@ set(EKA2L1_WEB_PRELOAD_DIR "${CMAKE_CURRENT_BINARY_DIR}/preload")
 #   /resources/         -> GLES shaders (with Web swizzle sprite fragment overrides) + defaultbank.sf2
 #   /resources/upscale/ -> upscale fragment shaders
 #   /patch/             -> prebuilt Symbian HLE patch DLLs and .map files
+#   /resources/fonts/   -> open-license CJK fallback font (attached to all ROM faces by FBS)
+set(EKA2L1_WEB_FALLBACK_FONT "${CMAKE_SOURCE_DIR}/src/emu/web/resources/fonts/DroidSansFallbackFull.ttf.gz")
 file(GLOB EKA2L1_WEB_GLES_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/gles/*")
 file(GLOB EKA2L1_WEB_SWIZZLE_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/*.frag")
 file(GLOB EKA2L1_WEB_UPSCALE_SHADERS CONFIGURE_DEPENDS
@@ -18,6 +20,7 @@ file(GLOB EKA2L1_WEB_PATCH_FILES
 add_custom_target(eka2l1-web-assets
     COMMAND ${CMAKE_COMMAND} -E rm -rf "${EKA2L1_WEB_PRELOAD_DIR}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EKA2L1_WEB_PRELOAD_DIR}/resources/upscale"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${EKA2L1_WEB_PRELOAD_DIR}/resources/fonts"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EKA2L1_WEB_PRELOAD_DIR}/patch"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${EKA2L1_WEB_PRELOAD_DIR}/compat"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -31,6 +34,9 @@ add_custom_target(eka2l1-web-assets
         ${EKA2L1_WEB_UPSCALE_SHADERS}
         "${EKA2L1_WEB_PRELOAD_DIR}/resources/upscale/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EKA2L1_WEB_FALLBACK_FONT}"
+        "${EKA2L1_WEB_PRELOAD_DIR}/resources/fonts/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${EKA2L1_WEB_PATCH_FILES}
         "${EKA2L1_WEB_PRELOAD_DIR}/patch/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -39,7 +45,7 @@ add_custom_target(eka2l1-web-assets
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/miscs/panic/panic.json"
         "${EKA2L1_WEB_PRELOAD_DIR}/panic.json"
-    COMMENT "Staging EKA2L1 Web preload assets (shaders, SoundFont, HLE patches, compat tables)")
+    COMMENT "Staging EKA2L1 Web preload assets (shaders, SoundFont, HLE patches, fallback CJK font, compat tables)")
 
 add_executable(eka2l1-web
     session.h
@@ -115,4 +121,5 @@ target_link_options(eka2l1-web PRIVATE
     "--preload-file" "${EKA2L1_WEB_PRELOAD_DIR}@/")
 
 set_property(TARGET eka2l1-web APPEND PROPERTY LINK_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/wasmfs_compat.js")
+    "${CMAKE_CURRENT_SOURCE_DIR}/wasmfs_compat.js"
+    "${EKA2L1_WEB_FALLBACK_FONT}")

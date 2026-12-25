@@ -387,7 +387,8 @@ target_link_libraries(epocservs PRIVATE
         pugixml
         sqlite3
         re2::re2
-        mbedcrypto)
+        mbedcrypto
+        zlibstatic)
 
 if (WIN32)
         target_link_libraries(epocservs PRIVATE Ws2_32.lib)
