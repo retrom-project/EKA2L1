@@ -418,7 +418,9 @@ namespace eka2l1::epoc {
         REGISTER_HAL_D(sys, hal_category_kernel, kern_hal);
         REGISTER_HAL(sys, hal_category_variant, variant_hal);
         REGISTER_HAL(sys, hal_category_display, display_hal);
-        REGISTER_HAL(sys, hal_category_digister, digitiser_hal);
+        if (sys->is_touch_device_active()) {
+            REGISTER_HAL(sys, hal_category_digister, digitiser_hal);
+        }
         REGISTER_HAL(sys, hal_category_keyboard, keyboard_hal);
     }
 
@@ -455,7 +457,7 @@ namespace eka2l1::epoc {
         info.xy_input_size_pixels_ = crr_screen->size();
         info.display_size_pixels_ = crr_screen->size();
         info.physical_screen_size_ = info.display_size_pixels_ * epoc::get_approximate_pixel_to_twips_mul(kern->get_epoc_version()); // In twips
-        info.input_type_ = xy_input_type_pointer;
+        info.input_type_ = sys->is_touch_device_active() ? xy_input_type_pointer : xy_input_type_none;
         info.keyboard_id_ = 0;
         info.keyboard_present_ = 1;
         info.machine_unique_id_ = 0; // TODO: Machine Unique ID here

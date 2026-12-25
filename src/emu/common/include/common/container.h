@@ -30,6 +30,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace eka2l1::common {
@@ -78,7 +79,11 @@ namespace eka2l1::common {
                 return *this;
             }
 
-            bool operator!=(const iterator &ite) {
+            bool operator==(const iterator &ite) const {
+                return ite_ == ite.ite_;
+            }
+
+            bool operator!=(const iterator &ite) const {
                 return ite_ != ite.ite_;
             }
 
@@ -160,7 +165,7 @@ namespace eka2l1::common {
         /// A "slot" is made of a single `T`.
         static constexpr std::size_t slot_size = sizeof(T);
         // T must be safely memcpy-able and have a trivial default constructor.
-        static_assert(std::is_trivial_v<T>);
+        static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_default_constructible_v<T>);
         // Ensure capacity is sensible.
         static_assert(capacity_ < std::numeric_limits<std::size_t>::max() / 2);
         static_assert((capacity_ & (capacity_ - 1)) == 0, "capacity must be a power of two");

@@ -123,6 +123,10 @@ namespace eka2l1::arm {
         // may depend on it. Translators may then fold PC-relative literal loads.
         std::function<bool(std::uint32_t)> is_read_only;
 
+        // Optional: true when guest memory at this address belongs to the process-shared
+        // read-only ROM image. Translators may then share compiled code across ASIDs.
+        std::function<bool(std::uint32_t)> is_shared_rom;
+
         /**
          *  Stores register value and some pointer of the CPU.
         */

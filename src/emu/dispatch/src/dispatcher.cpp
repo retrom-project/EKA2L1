@@ -467,6 +467,7 @@ namespace eka2l1::dispatch {
             const address entryentry = trampoline_chunk_->base(nullptr).ptr_address() + trampoline_allocated_;
 
             if (seg->is_rom()) {
+                mem_->ensure_rom_range(orgaddr & ~1, 16);
                 void *ptr = mem_->get_real_pointer(orgaddr & ~1);
 
                 if (orgaddr & 1) {

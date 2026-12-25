@@ -19,8 +19,10 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 
 #include <common/chunkyseri.h>
 #include <mem/mem.h>
@@ -40,6 +42,8 @@ namespace eka2l1 {
     using address = uint32_t;
 
     void *get_raw_pointer(kernel::process *pr, address addr);
+    void *get_raw_pointer_range(kernel::process *pr, address addr, std::size_t length);
+    bool ensure_rom_host_range_for_process(kernel::process *pr, const void *host_ptr, std::size_t length);
 
     template <typename T>
     class ptr {
@@ -57,10 +61,22 @@ namespace eka2l1 {
         }
 
         T *get(kernel::process *pr) const {
+            if constexpr (!std::is_void_v<std::remove_cv_t<T>>) {
+                if constexpr (sizeof(T) > 1) {
+                    return reinterpret_cast<T *>(get_raw_pointer_range(pr, mem_address, sizeof(T)));
+                }
+            }
             return reinterpret_cast<T *>(get_raw_pointer(pr, mem_address));
         }
 
         T *get(memory_system *mem, const mem::asid optional_asid = -1) const {
+            if constexpr (!std::is_void_v<std::remove_cv_t<T>>) {
+                if constexpr (sizeof(T) > 1) {
+                    if (!mem || !mem->ensure_rom_range(mem_address, sizeof(T))) {
+                        return nullptr;
+                    }
+                }
+            }
             return reinterpret_cast<T *>(mem->get_real_pointer(mem_address, optional_asid));
         }
 

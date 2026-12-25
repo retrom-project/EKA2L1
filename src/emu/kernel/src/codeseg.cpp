@@ -892,6 +892,7 @@ namespace eka2l1::kernel {
         XXH32_state_t *state = XXH32_createState();
         std::uint8_t *mapped_code = nullptr;
         if (is_rom()) {
+            kern->get_memory_system()->ensure_rom_range(code_addr, code_size);
             get_code_run_addr(nullptr, &mapped_code);
         }
 

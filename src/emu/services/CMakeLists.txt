@@ -358,10 +358,21 @@ target_link_libraries(epocservs PUBLIC
         epocloader
         epocmem
         epocutils
-        uv_a
-        uvw
-        uvlooper
         thread-pool)
+
+if (EKA2L1_WEB)
+        get_target_property(SERVICE_SOURCES epocservs SOURCES)
+        list(FILTER SERVICE_SOURCES EXCLUDE REGEX "^src/bluetooth/protocols/")
+        list(FILTER SERVICE_SOURCES EXCLUDE REGEX "^src/internet/protocols/")
+        list(REMOVE_ITEM SERVICE_SOURCES src/notifier/bluetooth.cpp src/bluetooth/btmidman.cpp)
+        set_property(TARGET epocservs PROPERTY SOURCES ${SERVICE_SOURCES})
+        target_sources(epocservs PRIVATE src/browser_network.cpp)
+else()
+        target_link_libraries(epocservs PUBLIC
+                uv_a
+                uvw
+                uvlooper)
+endif()
 
 target_link_libraries(epocservs PRIVATE
         config
@@ -384,6 +395,6 @@ endif()
 
 if (APPLE)
         target_sources(epocservs PRIVATE src/bluetooth/protocols/mdns_dnssd.cpp)
-else()
+elseif (NOT EKA2L1_WEB)
         target_sources(epocservs PRIVATE src/bluetooth/protocols/mdns_socket.cpp)
 endif()

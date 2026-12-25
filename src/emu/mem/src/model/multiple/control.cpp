@@ -133,6 +133,10 @@ namespace eka2l1::mem {
     }
 
     void *control_multiple::get_host_pointer(const asid id, const vm_address addr) {
+        if (!ensure_rom_range(addr, 1)) {
+            return nullptr;
+        }
+
         if ((id > 0) && (dirs_.size() < id)) {
             return nullptr;
         }
@@ -145,6 +149,10 @@ namespace eka2l1::mem {
     }
 
     page_info *control_multiple::get_page_info(const asid id, const vm_address addr) {
+        if (!ensure_rom_range(addr, 1)) {
+            return nullptr;
+        }
+
         if ((id > 0) && (dirs_.size() < id)) {
             return nullptr;
         }

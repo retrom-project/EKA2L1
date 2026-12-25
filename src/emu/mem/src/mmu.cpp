@@ -97,6 +97,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::read_16bit_data(const vm_address addr, std::uint16_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -117,6 +122,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::read_32bit_data(const vm_address addr, std::uint32_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -137,6 +147,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::read_64bit_data(const vm_address addr, std::uint64_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -177,6 +192,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::write_16bit_data(const vm_address addr, std::uint16_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -197,6 +217,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::write_32bit_data(const vm_address addr, std::uint32_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -217,6 +242,11 @@ namespace eka2l1::mem {
     }
 
     bool mmu_base::write_64bit_data(const vm_address addr, std::uint64_t *data) {
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;
@@ -242,6 +272,11 @@ namespace eka2l1::mem {
         // re-reads) skip the page-directory walk. The TLB caches the host page
         // pointer, not the instruction word, so reads stay current; SMC still
         // invalidates the entry through make_dirty / imb_range.
+        if ((addr & manager_->offset_mask_) + sizeof(*data) > manager_->page_size()) {
+            if (!manager_->ensure_rom_range(addr, sizeof(*data))) {
+                return false;
+            }
+        }
         page_info *inf = manager_->get_page_info(current_addr_space(), addr);
         if (!inf || !inf->host_addr) {
             return false;

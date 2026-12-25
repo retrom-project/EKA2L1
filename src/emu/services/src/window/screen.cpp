@@ -25,6 +25,7 @@
 #include <services/window/screen.h>
 #include <services/window/window.h>
 
+#include <common/platform.h>
 #include <common/rgb.h>
 #include <common/time.h>
 #include <config/app_settings.h>
@@ -592,7 +593,7 @@ namespace eka2l1::epoc {
         eka2l1::drivers::command_list retrieved = builder.retrieve_command_list();
         driver->submit_command_list(retrieved);
 
-        if (performed && sync_screen_buffer) {
+        if (performed && sync_screen_buffer && (display_scale_factor == 1.0f)) {
             sync_screen_buffer_data(driver);
         }
     }
@@ -634,9 +635,11 @@ namespace eka2l1::epoc {
 
         requested_ui_scale_factor = setting.screen_upscale;
 
+#if !EKA2L1_PLATFORM(WEB)
         if (driver) {
             driver->set_upscale_shader(setting.filter_shader_name);
         }
+#endif
     }
 
     void screen::store_to_config(drivers::graphics_driver *driver, eka2l1::config::app_setting &setting) {

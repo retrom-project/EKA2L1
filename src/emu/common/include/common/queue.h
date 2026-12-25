@@ -220,6 +220,29 @@ namespace eka2l1 {
             return item;
         }
 
+        std::optional<T> try_pop() {
+            T item{ T() };
+
+            {
+                std::unique_lock<std::mutex> ulock(queue_mut_);
+
+                if (abort_ || queue_.empty()) {
+                    return std::nullopt;
+                }
+
+                item = queue_.front();
+                queue_.pop();
+            }
+
+            queue_cond_.notify_one();
+            return item;
+        }
+
+        bool empty() {
+            std::unique_lock<std::mutex> ulock(queue_mut_);
+            return queue_.empty();
+        }
+
         void abort() {
             abort_ = true;
             queue_cond_.notify_all();

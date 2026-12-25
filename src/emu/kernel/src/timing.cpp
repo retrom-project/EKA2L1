@@ -162,10 +162,6 @@ namespace eka2l1 {
             event evt = std::move(events_.back());
             events_.pop_back();
 
-            std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
-                return lhs.event_time > rhs.event_time;
-            });
-
             // Copy under the lock: register_event may grow the vector meanwhile
             timed_callback callback = event_types_[evt.event_type].callback;
             callback_running_ = true;
@@ -205,11 +201,11 @@ namespace eka2l1 {
         evt.event_user_data = userdata;
 
         bool should_nof = (events_.empty()) || (events_.back().event_time > evt.event_time);
-        events_.push_back(evt);
-
-        std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
-            return lhs.event_time > rhs.event_time;
-        });
+        auto insert_pos = std::upper_bound(events_.begin(), events_.end(), evt,
+            [](const event &lhs, const event &rhs) {
+                return lhs.event_time > rhs.event_time;
+            });
+        events_.insert(insert_pos, evt);
 
         if (should_nof) {
             new_event_evt_.set();
@@ -224,10 +220,6 @@ namespace eka2l1 {
 
         if (res != events_.end()) {
             events_.erase(res);
-
-            std::stable_sort(events_.begin(), events_.end(), [](const event &lhs, const event &rhs) {
-                return lhs.event_time > rhs.event_time;
-            });
 
             return true;
         }

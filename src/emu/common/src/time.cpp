@@ -42,6 +42,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 namespace eka2l1::common {
     std::uint64_t get_current_utc_time_in_microseconds_since_epoch() {
         return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -165,6 +169,15 @@ namespace eka2l1::common {
         return "UTC";
     }
 
+    static std::uint64_t get_teletimer_now_us() {
+#ifdef __EMSCRIPTEN__
+        const double now_ms = emscripten_get_now();
+        return (now_ms > 0.0) ? static_cast<std::uint64_t>(now_ms * 1000.0) : 0ULL;
+#else
+        return get_current_utc_time_in_microseconds_since_epoch();
+#endif
+    }
+
     struct basic_teletimer_micro : public teletimer {
     private:
         static constexpr std::uint64_t FROZEN_FLAG = 1ULL << 63;
@@ -187,7 +200,7 @@ namespace eka2l1::common {
         }
 
         void start() override {
-            state_ = get_current_utc_time_in_microseconds_since_epoch();
+            state_ = get_teletimer_now_us();
         }
 
         void stop() override {
@@ -196,8 +209,8 @@ namespace eka2l1::common {
                 return;
             }
 
-            stopped_at_ = get_current_utc_time_in_microseconds_since_epoch();
-            state_ = (stopped_at_ - current) | FROZEN_FLAG;
+            stopped_at_ = get_teletimer_now_us();
+            state_ = ((stopped_at_ > current) ? (stopped_at_ - current) : 0ULL) | FROZEN_FLAG;
         }
 
         std::uint64_t resume() override {
@@ -206,8 +219,9 @@ namespace eka2l1::common {
                 return 0;
             }
 
-            const std::uint64_t now = get_current_utc_time_in_microseconds_since_epoch();
-            state_ = now - (current & ~FROZEN_FLAG);
+            const std::uint64_t now = get_teletimer_now_us();
+            const std::uint64_t elapsed = current & ~FROZEN_FLAG;
+            state_ = (now > elapsed) ? (now - elapsed) : 0ULL;
 
             // The host clock may have been set back meanwhile
             return (now > stopped_at_) ? (now - stopped_at_) : 0;
@@ -234,7 +248,8 @@ namespace eka2l1::common {
                 return current & ~FROZEN_FLAG;
             }
 
-            return get_current_utc_time_in_microseconds_since_epoch() - current;
+            const std::uint64_t now = get_teletimer_now_us();
+            return (now > current) ? (now - current) : 0ULL;
         }
 
         std::uint64_t nanoseconds() override {

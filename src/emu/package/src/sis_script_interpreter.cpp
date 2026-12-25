@@ -60,7 +60,7 @@ namespace eka2l1 {
         }
 
         bool ss_interpreter::package(sis_uid uid) {
-            if (mngr->installed(uid.uid)) {
+            if (mngr->installed(uid.uid) || (mngr->package(uid.uid) != nullptr)) {
                 return true;
             }
 
@@ -360,12 +360,12 @@ namespace eka2l1 {
             }
 
             case ss_expr_op::ELogOpAnd: {
-                pass = static_cast<std::uint32_t>(lhs) & static_cast<std::uint32_t>(rhs);
+                pass = ((lhs != 0) && (rhs != 0)) ? 1 : 0;
                 break;
             }
 
             case ss_expr_op::ELogOpOr: {
-                pass = static_cast<std::uint32_t>(lhs) | static_cast<std::uint32_t>(rhs);
+                pass = ((lhs != 0) || (rhs != 0)) ? 1 : 0;
                 break;
             }
 
@@ -381,7 +381,15 @@ namespace eka2l1 {
             }
 
             case ss_expr_op::EFuncExists: {
-                pass = io->exist(eka2l1::guest_path{expr->val.unicode_string});
+                pass = io->exist(eka2l1::guest_path{expr->val.unicode_string}) ? 1 : 0;
+                break;
+            }
+
+            case ss_expr_op::EFuncDevProperties: {
+                // Symbian SIS PACKAGE(uid) predicate: true iff package/platform UID is registered.
+                sis_uid uid{};
+                uid.uid = static_cast<std::uint32_t>(lhs);
+                pass = package(uid) ? 1 : 0;
                 break;
             }
 
@@ -411,6 +419,12 @@ namespace eka2l1 {
         // not on the drive yet. For an app this is its UID3, which is what lets a
         // package be traced back to the app it installs.
         static epoc::uid read_executable_sid(io_system *io, const guest_path &target) {
+            if (const auto info = io->get_entry_info(target)) {
+                if (info->has_cached_sid) {
+                    return info->cached_sid;
+                }
+            }
+
             symfile exe_file = io->open_file(eka2l1::guest_path{target}, READ_MODE | BIN_MODE);
             if (!exe_file) {
                 return 0;

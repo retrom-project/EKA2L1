@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/EKA2L1",
+  "defaultBranch": "retrom/g847a4d6b309b",
+  "upstreamMirrorBranch": "master",
+  "upstreams": [
+    {
+      "role": "eka2l1",
+      "repository": "https://github.com/EKA2L1/EKA2L1",
+      "refType": "COMMIT",
+      "ref": "847a4d6b309b1de870aa7f8c48b978791d35e9ec",
+      "commit": "847a4d6b309b1de870aa7f8c48b978791d35e9ec"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-g847a4d6b309b-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "eka2l1-host-v1",
+  "releaseAssets": [
+    "LICENSE",
+    "eka2l1.mjs",
+    "eka2l1.wasm",
+    "eka2l1.data",
+    "rpg-runtime-release.json"
+  ]
+}

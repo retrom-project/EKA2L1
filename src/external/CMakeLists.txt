@@ -142,7 +142,7 @@ target_include_directories(pugixml PUBLIC pugixml/src)
 
 # fmt
 add_subdirectory(fmt)
-if (ANDROID)
+if (ANDROID OR EKA2L1_WEB)
     # fmt 11.2 uses malloc/free in a public header without including <stdlib.h>.
     target_compile_options(fmt PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include stdlib.h>")
 endif()
@@ -215,7 +215,7 @@ add_subdirectory(glm)
 # Dynarmic: disable tests
 option(DYNARMIC_TESTS "Enable dynarmic tests" OFF)
 
-if (NOT ARCHITECTURE_ARM32 AND (NOT EKA2L1_IOS OR EKA2L1_IOS_DYNARMIC))
+if (NOT ARCHITECTURE_ARM32 AND NOT EKA2L1_WEB AND (NOT EKA2L1_IOS OR EKA2L1_IOS_DYNARMIC))
     # On iOS, dynarmic is only compiled when EKA2L1_IOS_DYNARMIC is set
     # (simulator default, sideload-only device builds); App Store / TestFlight
     # builds omit it entirely.
@@ -246,18 +246,22 @@ if (MSVC)
     target_include_directories(libdemangle PUBLIC libdemangle/include)
 endif()
 
-add_library(glad glad/include/glad/glad.h glad/src/glad.c)
-target_include_directories(glad PUBLIC glad/include)
+if (NOT EKA2L1_IOS AND NOT EKA2L1_WEB)
+    add_library(glad glad/include/glad/glad.h glad/src/glad.c)
+    target_include_directories(glad PUBLIC glad/include)
+endif()
 
 #stb
 add_library(stb INTERFACE)
 target_include_directories(stb INTERFACE stb)
 
 #catch2
-option (CATCH_BUILD_TESTING "Build catch testing" OFF)
-option (CATCH_ENABLE_WERROR "Disable catch werror" OFF)
+if (NOT EKA2L1_WEB)
+    option (CATCH_BUILD_TESTING "Build catch testing" OFF)
+    option (CATCH_ENABLE_WERROR "Disable catch werror" OFF)
 
-add_subdirectory(Catch2)
+    add_subdirectory(Catch2)
+endif()
 
 # Microprofile
 add_library(microprofile STATIC microprofile/microprofile.cpp microprofile/microprofile.h)
@@ -273,7 +277,7 @@ target_include_directories(xxHash PUBLIC xxHash)
 # demuxer of the bundled fork, and the AMR-NB encoder unless it was built with libopencore-amrnb.
 option(EKA2L1_USE_SYSTEM_FFMPEG "Link the FFmpeg libraries of the system instead of building the bundled FFmpeg" OFF)
 
-if (NOT EKA2L1_USE_SYSTEM_FFMPEG)
+if (NOT EKA2L1_USE_SYSTEM_FFMPEG AND (NOT EKA2L1_WEB OR EKA2L1_WEB_ENABLE_FFMPEG))
 ## opencore-amr: backs FFmpeg's libopencore_amrnb encoder.
 set(OPENCORE_AMRNB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb")
 file(GLOB OPENCORE_AMRNB_SOURCES
@@ -344,7 +348,7 @@ option (BUNDLE_SPEEX "Bundle the speex library" ON)
 # Sanitizers come from the global compiler flags, not cubeb's sanitizers-cmake
 option (USE_SANITIZERS "Use sanitizers" OFF)
 
-if (NOT EKA2L1_IOS)
+if (NOT EKA2L1_IOS AND NOT EKA2L1_WEB)
     # iOS uses a native AURemoteIO audio_driver (see
     # src/emu/drivers/.../audiounit_ios). cubeb's bundled cubeb_audiounit.cpp
     # targets macOS CoreAudio HAL and doesn't cleanly compile on the iOS SDK.
@@ -360,7 +364,7 @@ if(EKA2L1_USE_SYSTEM_FFMPEG)
     add_library(ffmpeg INTERFACE)
     target_link_libraries(ffmpeg INTERFACE PkgConfig::SYSTEM_FFMPEG)
     set(EKA2L1_HAVE_FFMPEG ON CACHE INTERNAL "FFmpeg is available for this build" FORCE)
-elseif(NOT EKA2L1_IOS OR EKA2L1_IOS_ENABLE_FFMPEG)
+elseif((NOT EKA2L1_IOS OR EKA2L1_IOS_ENABLE_FFMPEG) AND (NOT EKA2L1_WEB OR EKA2L1_WEB_ENABLE_FFMPEG))
     add_subdirectory(ffmpeg)
     set(EKA2L1_HAVE_FFMPEG ON CACHE INTERNAL "FFmpeg is available for this build" FORCE)
 else()
@@ -420,7 +424,7 @@ set (TSF_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "TSF include path")
 
 # SDL2
 # Can't believe in 2022 the official CMake can't still ship a FindSDL2 with the program...
-if (NOT ANDROID AND NOT EKA2L1_IOS)
+if (NOT ANDROID AND NOT EKA2L1_IOS AND NOT EKA2L1_WEB)
     set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/sdl2-cmake-scripts")
 
     if(APPLE)
@@ -437,6 +441,7 @@ if (NOT ANDROID AND NOT EKA2L1_IOS)
     target_link_libraries(SDL2 INTERFACE "${SDL2_LIBRARY}")
 endif()
 
+if (NOT EKA2L1_WEB)
 # libuv
 option(LIBUV_BUILD_TESTS "Build test for libuv" OFF)
 option(LIBUV_BUILD_BENCH "Build bench for libuv" OFF)
@@ -467,6 +472,7 @@ option (UPNPC_BUILD_SAMPLE "Build sample executables" FALSE)
 option (UPNPC_NO_INSTALL "Disable installation" TRUE)
 
 add_subdirectory(miniupnp/miniupnpc)
+endif()
 
 # libtess2
 
@@ -508,7 +514,7 @@ add_definitions(-DFT_CONFIG_OPTION_SUBPIXEL_RENDERING)
 set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
 set(FT_ENABLE_ERROR_STRINGS ON CACHE BOOL "" FORCE)
 
-if (EKA2L1_IOS)
+if (EKA2L1_IOS OR EKA2L1_WEB)
     # freetype's CMake autoprobe would otherwise pick up Homebrew's macOS
     # libpng / zlib / bzip2 / brotli, which link as macOS dylibs and fail
     # the iOS link step. The Symbian content we render through freetype

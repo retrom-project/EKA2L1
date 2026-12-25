@@ -57,7 +57,7 @@ namespace eka2l1::mem {
     }
 
     void *mmu_multiple::get_host_pointer(const vm_address addr) {
-        if (!cur_dir_) {
+        if (!cur_dir_ || !manager_->ensure_rom_range(addr, 1)) {
             return nullptr;
         }
 
@@ -65,7 +65,7 @@ namespace eka2l1::mem {
     }
 
     page_info *mmu_multiple::get_page_info(const vm_address addr) {
-        if (!cur_dir_) {
+        if (!cur_dir_ || !manager_->ensure_rom_range(addr, 1)) {
             return nullptr;
         }
 

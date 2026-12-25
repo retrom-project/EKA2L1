@@ -59,9 +59,11 @@ namespace eka2l1 {
         enable_features.push_back(feature_id_opengl_es_3d_api);
         enable_features.push_back(feature_id_flash_lite_viewer);
         enable_features.push_back(feature_id_side_volume_key);
-        enable_features.push_back(feature_id_pen);
         enable_features.push_back(feature_id_vibra);
-        enable_features.push_back(feature_id_pen_calibration);
+        if (sys->is_touch_device_active()) {
+            enable_features.push_back(feature_id_pen);
+            enable_features.push_back(feature_id_pen_calibration);
+        }
 
         // Every S60 device ships the help application, and AVKON adjusts a menu pane
         // depending on whether it is there. A ROM's featreg.cfg is usually near-empty

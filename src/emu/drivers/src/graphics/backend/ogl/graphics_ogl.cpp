@@ -34,6 +34,10 @@
 #include <common/platform.h>
 #if EKA2L1_PLATFORM(IOS)
 #include <drivers/graphics/backend/ogl/ios_gl_loader.h>
+#elif EKA2L1_PLATFORM(WEB)
+#include <drivers/graphics/backend/ogl/web_gl_loader.h>
+#include <emscripten/eventloop.h>
+#include <emscripten/emscripten.h>
 #else
 #include <glad/glad.h>
 #endif
@@ -139,6 +143,23 @@ namespace eka2l1::drivers {
         GLint minor_gl = 0;
         glGetIntegerv(GL_MAJOR_VERSION, &major_gl);
         glGetIntegerv(GL_MINOR_VERSION, &minor_gl);
+#if EKA2L1_PLATFORM(WEB)
+        web_proxy_queue_ = em_proxying_queue_create();
+        constexpr GLenum kUnmaskedRendererWebGL = 0x9246;
+        if (const auto *unmasked = reinterpret_cast<const char *>(glGetString(kUnmaskedRendererWebGL))) {
+            web_gl_renderer_ = unmasked;
+        }
+        glGetError();
+        if (web_gl_renderer_.empty()) {
+            if (const auto *renderer = reinterpret_cast<const char *>(glGetString(GL_RENDERER))) {
+                web_gl_renderer_ = renderer;
+            }
+        }
+        if (const auto *version = reinterpret_cast<const char *>(glGetString(GL_VERSION))) {
+            web_gl_version_ = version;
+        }
+        LOG_INFO(DRIVER_GRAPHICS, "WebGL2 context initialized: {} ({})", web_gl_version_, web_gl_renderer_);
+#endif
 
         if (!is_gles && (major_gl < 4)) {
             std::vector<std::string> GL_REQUIRED_EXTENSIONS = {
@@ -167,9 +188,11 @@ namespace eka2l1::drivers {
                 }
             }
         } else {
+#if !EKA2L1_PLATFORM(WEB)
             if ((minor_gl >= 3) || is_gles) {
                 feature_flags_ |= OGL_FEATURE_SUPPORT_ETC2;
             }
+#endif
         }
 
         std::int32_t ext_count = 0;
@@ -177,7 +200,9 @@ namespace eka2l1::drivers {
 
         for (std::int32_t i = 0; i < ext_count; i++) {
             const GLubyte *next_extension = glGetStringi(GL_EXTENSIONS, i);
-            if (strcmp(reinterpret_cast<const char*>(next_extension), "GL_ARB_ES3_compatibility") == 0) {
+            if (strcmp(reinterpret_cast<const char*>(next_extension), "GL_ARB_ES3_compatibility") == 0
+                || strcmp(reinterpret_cast<const char*>(next_extension), "WEBGL_compressed_texture_etc") == 0
+                || strcmp(reinterpret_cast<const char*>(next_extension), "GL_WEBGL_compressed_texture_etc") == 0) {
                 feature_flags_ |= OGL_FEATURE_SUPPORT_ETC2;
             }
 
@@ -230,6 +255,13 @@ namespace eka2l1::drivers {
     }
 
     ogl_graphics_driver::~ogl_graphics_driver() {
+#if EKA2L1_PLATFORM(WEB)
+        release_gl_resources();
+        if (web_proxy_queue_) {
+            em_proxying_queue_destroy(web_proxy_queue_);
+            web_proxy_queue_ = nullptr;
+        }
+#else
         bmp_textures.clear();
         graphic_objects.clear();
 
@@ -237,6 +269,9 @@ namespace eka2l1::drivers {
         brush_program.reset();
         mask_program.reset();
         pen_program.reset();
+        upscale_program = nullptr;
+        upscale_program_cache_.clear();
+        compiled_upscale_shader_.clear();
 
         GLuint vao_to_del[3] = { sprite_vao, brush_vao, pen_vao };
         GLuint vbo_to_del[3] = { sprite_vbo, brush_vbo, pen_vbo };
@@ -245,7 +280,68 @@ namespace eka2l1::drivers {
         glDeleteVertexArrays(3, vao_to_del);
         glDeleteBuffers(3, vbo_to_del);
         glDeleteBuffers(2, ibo_to_del);
+#endif
     }
+
+#if EKA2L1_PLATFORM(WEB)
+    void ogl_graphics_driver::release_gl_resources() {
+        if (web_gl_released_.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (context_) {
+            context_->make_current();
+        }
+        bmp_textures.clear();
+        graphic_objects.clear();
+
+        sprite_program.reset();
+        brush_program.reset();
+        mask_program.reset();
+        pen_program.reset();
+        upscale_program = nullptr;
+        upscale_program_cache_.clear();
+        compiled_upscale_shader_.clear();
+
+        if (sprite_vao || brush_vao || pen_vao) {
+            GLuint vao_to_del[3] = { sprite_vao, brush_vao, pen_vao };
+            GLuint vbo_to_del[3] = { sprite_vbo, brush_vbo, pen_vbo };
+            GLuint ibo_to_del[2] = { sprite_ibo, pen_ibo };
+            glDeleteVertexArrays(3, vao_to_del);
+            glDeleteBuffers(3, vbo_to_del);
+            glDeleteBuffers(2, ibo_to_del);
+            sprite_vao = brush_vao = pen_vao = 0;
+            sprite_vbo = brush_vbo = pen_vbo = 0;
+            sprite_ibo = pen_ibo = 0;
+        }
+        context_.reset();
+    }
+
+    static GLint web_swizzle_code(const channel_swizzle sw) {
+        switch (sw) {
+        case channel_swizzle::red: return 0;
+        case channel_swizzle::green: return 1;
+        case channel_swizzle::blue: return 2;
+        case channel_swizzle::alpha: return 3;
+        case channel_swizzle::zero: return 4;
+        case channel_swizzle::one: return 5;
+        default: return 0;
+        }
+    }
+
+    static void upload_web_swizzle(GLint location, const texture *tex) {
+        if (location < 0) {
+            return;
+        }
+        GLint sw[4] = { 0, 1, 2, 3 };
+        if (const auto *otex = dynamic_cast<const ogl_texture *>(tex)) {
+            const auto &s = otex->get_channel_swizzle();
+            for (int i = 0; i < 4; ++i) {
+                sw[i] = web_swizzle_code(s[i]);
+            }
+        }
+        glUniform4iv(location, 1, sw);
+    }
+#endif
 
     bool ogl_graphics_driver::support_extension(const graphics_driver_extension ext) {
         if (ext == graphics_driver_extension_glsl_es_100) {
@@ -313,11 +409,11 @@ namespace eka2l1::drivers {
         mask_program = std::make_unique<ogl_shader_program>();
         brush_program = std::make_unique<ogl_shader_program>();
         pen_program = std::make_unique<ogl_shader_program>();
-        upscale_program = std::make_unique<ogl_shader_program>();
+        auto default_upscale = std::make_unique<ogl_shader_program>();
 
         sprite_program->create(this, sprite_norm_vertex_module.get(), sprite_norm_fragment_module.get());
         mask_program->create(this, sprite_norm_vertex_module.get(), sprite_mask_fragment_module.get());
-        upscale_program->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get());
+        default_upscale->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get());
         brush_program->create(this, brush_vertex_module.get(), brush_fragment_module.get());
         pen_program->create(this, pen_vertex_module.get(), pen_fragment_module.get());
 
@@ -382,16 +478,26 @@ namespace eka2l1::drivers {
         color_loc = sprite_program->get_uniform_location("u_color").value_or(-1);
         proj_loc = sprite_program->get_uniform_location("u_proj").value_or(-1);
         model_loc = sprite_program->get_uniform_location("u_model").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        tex_swizzle_loc = sprite_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
         in_position_loc = is_stricted() ? 0 : sprite_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc = is_stricted() ? 1 : sprite_program->get_attrib_location("in_texcoord").value_or(-1);
 
-        color_upscaled_loc = upscale_program->get_uniform_location("u_color").value_or(-1);
-        proj_upscaled_loc = upscale_program->get_uniform_location("u_proj").value_or(-1);
-        model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
-        texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
-        pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
-        in_position_loc_upscale = is_stricted() ? 0 : upscale_program->get_attrib_location("in_position").value_or(-1);
-        in_texcoord_loc_upscale = is_stricted() ? 1 : upscale_program->get_attrib_location("in_texcoord").value_or(-1);
+        cached_upscale_program default_entry;
+        default_entry.color_loc = default_upscale->get_uniform_location("u_color").value_or(-1);
+        default_entry.proj_loc = default_upscale->get_uniform_location("u_proj").value_or(-1);
+        default_entry.model_loc = default_upscale->get_uniform_location("u_model").value_or(-1);
+        default_entry.texel_delta_loc = default_upscale->get_uniform_location("u_texelDelta").value_or(-1);
+        default_entry.pixel_delta_loc = default_upscale->get_uniform_location("u_pixelDelta").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        default_entry.tex_swizzle_loc = default_upscale->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
+        default_entry.in_position_loc = is_stricted() ? 0 : default_upscale->get_attrib_location("in_position").value_or(-1);
+        default_entry.in_texcoord_loc = is_stricted() ? 1 : default_upscale->get_attrib_location("in_texcoord").value_or(-1);
+        default_entry.program = std::move(default_upscale);
+        auto [it, _] = upscale_program_cache_.insert_or_assign("Default", std::move(default_entry));
+        apply_upscale_program("Default", it->second);
 
         color_loc_brush = brush_program->get_uniform_location("u_color").value_or(-1);
         proj_loc_brush = brush_program->get_uniform_location("u_proj").value_or(-1);
@@ -404,6 +510,10 @@ namespace eka2l1::drivers {
         source_loc_mask = mask_program->get_uniform_location("u_tex").value_or(-1);
         mask_loc_mask = mask_program->get_uniform_location("u_mask").value_or(-1);
         flat_blend_loc_mask = mask_program->get_uniform_location("u_flat").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        mask_tex_swizzle_loc = mask_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+        mask_mask_swizzle_loc = mask_program->get_uniform_location("u_mask_swizzle").value_or(-1);
+#endif
         in_position_loc_mask = is_stricted() ? 0 : mask_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc_mask = is_stricted() ? 1 : mask_program->get_attrib_location("in_texcoord").value_or(-1);
         
@@ -415,18 +525,52 @@ namespace eka2l1::drivers {
         viewport_loc_pen = pen_program->get_uniform_location("u_viewport").value_or(-1);
     }
 
+    void ogl_graphics_driver::apply_upscale_program(const std::string &name, const cached_upscale_program &entry) {
+        upscale_program = entry.program.get();
+        color_upscaled_loc = entry.color_loc;
+        proj_upscaled_loc = entry.proj_loc;
+        model_upscaled_loc = entry.model_loc;
+        texel_delta_upscaled_loc_ = entry.texel_delta_loc;
+        pixel_delta_upscaled_loc_ = entry.pixel_delta_loc;
+#if EKA2L1_PLATFORM(WEB)
+        upscaled_tex_swizzle_loc = entry.tex_swizzle_loc;
+#endif
+        in_position_loc_upscale = entry.in_position_loc;
+        in_texcoord_loc_upscale = entry.in_texcoord_loc;
+        compiled_upscale_shader_ = name;
+    }
+
     void ogl_graphics_driver::commit_upscale_shader_change() {
-        if (pending_upscale_shader_.empty()) {
+        std::string requested;
+        {
+            std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+            if (pending_upscale_shader_.empty()) {
+                return;
+            }
+            requested = std::move(pending_upscale_shader_);
+            pending_upscale_shader_.clear();
+        }
+
+        if (requested == "default") {
+            requested = "Default";
+        }
+
+        if (upscale_program && (requested == compiled_upscale_shader_)) {
+            return;
+        }
+
+        if (auto cached = upscale_program_cache_.find(requested); cached != upscale_program_cache_.end()) {
+            apply_upscale_program(requested, cached->second);
             return;
         }
 
         std::string extra_header = "";
 
         host_path shader_file;
-        if ((pending_upscale_shader_ == "default") || (pending_upscale_shader_ == "Default")) {
+        if (requested == "Default") {
             shader_file = host_path(sprite_upscaled_f_path);
         } else {
-            shader_file = host_path("resources/upscale/").join(pending_upscale_shader_ + ".frag");
+            shader_file = host_path("resources/upscale/").join(requested + ".frag");
             if (is_gles) {
                 extra_header = "#version 300 es\n";
             } else {
@@ -440,31 +584,36 @@ namespace eka2l1::drivers {
         auto upscale_program_new = std::make_unique<ogl_shader_program>();
 
         if (!upscale_program_new->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get())) {
-            pending_upscale_shader_.clear();
+            LOG_ERROR(DRIVER_GRAPHICS, "Failed to compile/link upscale shader '{}', keeping '{}'", requested, compiled_upscale_shader_);
+            std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+            if (pending_upscale_shader_.empty()) {
+                active_upscale_shader_ = compiled_upscale_shader_.empty() ? "Default" : compiled_upscale_shader_;
+            }
             return;
         }
 
-        upscale_program = std::move(upscale_program_new);
+        cached_upscale_program entry;
+        entry.color_loc = upscale_program_new->get_uniform_location("u_color").value_or(-1);
+        entry.proj_loc = upscale_program_new->get_uniform_location("u_proj").value_or(-1);
+        entry.model_loc = upscale_program_new->get_uniform_location("u_model").value_or(-1);
+        entry.texel_delta_loc = upscale_program_new->get_uniform_location("u_texelDelta").value_or(-1);
+        entry.pixel_delta_loc = upscale_program_new->get_uniform_location("u_pixelDelta").value_or(-1);
+#if EKA2L1_PLATFORM(WEB)
+        entry.tex_swizzle_loc = upscale_program_new->get_uniform_location("u_tex_swizzle").value_or(-1);
+#endif
+        entry.in_position_loc = is_stricted() ? 0 : upscale_program_new->get_attrib_location("in_position").value_or(-1);
+        entry.in_texcoord_loc = is_stricted() ? 1 : upscale_program_new->get_attrib_location("in_texcoord").value_or(-1);
+        entry.program = std::move(upscale_program_new);
 
-        color_upscaled_loc = upscale_program->get_uniform_location("u_color").value_or(-1);
-        proj_upscaled_loc = upscale_program->get_uniform_location("u_proj").value_or(-1);
-        model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
-        texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
-        pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
-        in_position_loc_upscale = upscale_program->get_attrib_location("in_position").value_or(-1);
-        in_texcoord_loc_upscale = upscale_program->get_attrib_location("in_texcoord").value_or(-1);
-
-        pending_upscale_shader_.clear();
+        auto [it, _] = upscale_program_cache_.insert_or_assign(requested, std::move(entry));
+        apply_upscale_program(requested, it->second);
     }
 
     void ogl_graphics_driver::set_upscale_shader(const std::string &name) {
-        if (name.empty()) {
-            pending_upscale_shader_ = "Default";
-            active_upscale_shader_ = "Default";
-        } else {
-            pending_upscale_shader_ = name;
-            active_upscale_shader_ = name;
-        }
+        std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+        const std::string normalized = (name.empty() || (name == "default")) ? "Default" : name;
+        pending_upscale_shader_ = normalized;
+        active_upscale_shader_ = normalized;
     }
 
     void ogl_graphics_driver::bind_swapchain_framebuf() {
@@ -473,9 +622,16 @@ namespace eka2l1::drivers {
             surface_update_needed = false;
         }
 
-        if ((new_surface_size_.x > 0) && (new_surface_size_.y > 0)) {
-            context_->update(static_cast<std::uint32_t>(new_surface_size_.x), static_cast<std::uint32_t>(new_surface_size_.y));
-            new_surface_size_ = { -1, -1 };
+        eka2l1::vec2 pending_size{ -1, -1 };
+        {
+            std::lock_guard<std::mutex> lock(surface_size_mutex_);
+            if ((new_surface_size_.x > 0) && (new_surface_size_.y > 0)) {
+                pending_size = new_surface_size_;
+                new_surface_size_ = { -1, -1 };
+            }
+        }
+        if ((pending_size.x > 0) && (pending_size.y > 0)) {
+            context_->update(static_cast<std::uint32_t>(pending_size.x), static_cast<std::uint32_t>(pending_size.y));
         }
 
         // On iOS, there is no default framebuffer; the EAGL context owns the
@@ -490,6 +646,7 @@ namespace eka2l1::drivers {
     }
 
     void ogl_graphics_driver::update_surface_size(const eka2l1::vec2 &new_size) {
+        std::lock_guard<std::mutex> lock(surface_size_mutex_);
         new_surface_size_ = new_size;
     }
 
@@ -766,16 +923,28 @@ namespace eka2l1::drivers {
         const GLfloat color[] = { 255.0f, 255.0f, 255.0f, 255.0f };
 
         if (flags & bitmap_draw_flag_use_upscale_shader) {
-            glUniformMatrix4fv(model_upscaled_loc, 1, false, glm::value_ptr(model_matrix));
-            glUniformMatrix4fv(proj_upscaled_loc, 1, false, glm::value_ptr(projection_matrix));
-
-            glUniform4fv(color_upscaled_loc, 1, color);
+            if (model_upscaled_loc >= 0) {
+                glUniformMatrix4fv(model_upscaled_loc, 1, false, glm::value_ptr(model_matrix));
+            }
+            if (proj_upscaled_loc >= 0) {
+                glUniformMatrix4fv(proj_upscaled_loc, 1, false, glm::value_ptr(projection_matrix));
+            }
+            if (color_upscaled_loc >= 0) {
+                glUniform4fv(color_upscaled_loc, 1, color);
+            }
 
             float texel_delta[2] = { 1.0f / static_cast<float>(source_rect.size.x), 1.0f / static_cast<float>(source_rect.size.y) };
             float pixel_delta[2] = { 1.0f / static_cast<float>(dest_rect.size.x), 1.0f / static_cast<float>(dest_rect.size.y) };
 
-            glUniform2fv(texel_delta_upscaled_loc_, 1, texel_delta);
-            glUniform2fv(pixel_delta_upscaled_loc_, 1, pixel_delta);
+            if (texel_delta_upscaled_loc_ >= 0) {
+                glUniform2fv(texel_delta_upscaled_loc_, 1, texel_delta);
+            }
+            if (pixel_delta_upscaled_loc_ >= 0) {
+                glUniform2fv(pixel_delta_upscaled_loc_, 1, pixel_delta);
+            }
+#if EKA2L1_PLATFORM(WEB)
+            upload_web_swizzle(upscaled_tex_swizzle_loc, draw_texture);
+#endif
         } else {
             glUniformMatrix4fv((mask_draw_texture ? model_loc_mask : model_loc), 1, false, glm::value_ptr(model_matrix));
             glUniformMatrix4fv((mask_draw_texture ? proj_loc_mask : proj_loc), 1, false, glm::value_ptr(projection_matrix));
@@ -785,6 +954,14 @@ namespace eka2l1::drivers {
             } else {
                 glUniform4fv((mask_draw_texture ? color_loc_mask : color_loc), 1, color);
             }
+#if EKA2L1_PLATFORM(WEB)
+            if (mask_draw_texture) {
+                upload_web_swizzle(mask_tex_swizzle_loc, draw_texture);
+                upload_web_swizzle(mask_mask_swizzle_loc, mask_draw_texture);
+            } else {
+                upload_web_swizzle(tex_swizzle_loc, draw_texture);
+            }
+#endif
         }
 
         if (mask_draw_texture) {
@@ -925,15 +1102,15 @@ namespace eka2l1::drivers {
         if (vert_off == 0) {
             glDrawElements(prim_mode_to_gl_enum(prim_mode), count, data_format_to_gl_enum(val_type), reinterpret_cast<GLvoid *>(index_off_64));
         } else {
-#if EKA2L1_PLATFORM(IOS)
-            // ios_gl_loader's glDrawElementsBaseVertex stub drops the base vertex
-            // (GLES3.0 has no base-vertex draw). No caller passes a non-zero base
-            // today; surface it loudly if one ever does instead of silently
-            // rendering the wrong vertices.
+#if EKA2L1_PLATFORM(IOS) || EKA2L1_PLATFORM(WEB)
+            // ios_gl_loader/web_gl_loader's glDrawElementsBaseVertex stub drops
+            // the base vertex (GLES3.0/WebGL2 has no base-vertex draw). No
+            // caller passes a non-zero base today; surface it loudly if one
+            // ever does instead of silently rendering the wrong vertices.
             static bool base_vertex_warned = false;
             if (!base_vertex_warned) {
                 base_vertex_warned = true;
-                LOG_ERROR(DRIVER_GRAPHICS, "draw_indexed with non-zero base vertex ({}) is unsupported on iOS; geometry will use the wrong vertices", vert_off);
+                LOG_ERROR(DRIVER_GRAPHICS, "draw_indexed with non-zero base vertex ({}) is unsupported on GLES3/WebGL2; geometry will use the wrong vertices", vert_off);
             }
 #endif
             glDrawElementsBaseVertex(prim_mode_to_gl_enum(prim_mode), count, data_format_to_gl_enum(val_type), reinterpret_cast<GLvoid *>(index_off_64), vert_off);
@@ -1901,6 +2078,9 @@ namespace eka2l1::drivers {
             return;
         }
         list_queue.push(list);
+#if EKA2L1_PLATFORM(WEB)
+        web_schedule_pump();
+#endif
     }
 
     void ogl_graphics_driver::display(command &cmd) {
@@ -2088,7 +2268,105 @@ namespace eka2l1::drivers {
         }
     }
 
+#if EKA2L1_PLATFORM(WEB)
+    void ogl_graphics_driver::web_schedule_pump() {
+        if (!web_worker_ready_.load(std::memory_order_acquire) || !web_proxy_queue_) {
+            return;
+        }
+        if (!web_pump_pending_.exchange(true, std::memory_order_acq_rel)) {
+            emscripten_proxy_async(web_proxy_queue_, web_worker_thread_, &ogl_graphics_driver::web_proxy_callback, this);
+        }
+    }
+
+    void ogl_graphics_driver::web_proxy_callback(void *arg) {
+        static_cast<ogl_graphics_driver *>(arg)->web_pump_commands();
+    }
+
+    void ogl_graphics_driver::web_timeout_callback(void *arg) {
+        auto *self = static_cast<ogl_graphics_driver *>(arg);
+        self->web_timeout_pending_.store(false, std::memory_order_release);
+        self->web_pump_commands();
+    }
+
+    void ogl_graphics_driver::web_finish_worker() {
+        web_worker_ready_.store(false, std::memory_order_release);
+        while (auto leftover = list_queue.try_pop()) {
+            delete[] leftover->base_;
+        }
+        release_gl_resources();
+        while (emscripten_runtime_keepalive_check()) {
+            emscripten_runtime_keepalive_pop();
+        }
+        pthread_exit(nullptr);
+    }
+
+    void ogl_graphics_driver::web_pump_commands() {
+        while (true) {
+            web_pump_pending_.store(false, std::memory_order_release);
+
+            if (should_stop.load(std::memory_order_acquire)) {
+                web_finish_worker();
+                return;
+            }
+
+            bool presented = false;
+            while (!should_stop.load(std::memory_order_acquire)) {
+                std::optional<command_list> list = list_queue.try_pop();
+                if (!list) {
+                    break;
+                }
+
+                const double t0_ms = emscripten_get_now();
+                for (std::size_t i = 0; i < list->size_; i++) {
+                    if (list->base_[i].opcode_ == graphics_driver_display) {
+                        presented = true;
+                    }
+                    dispatch(list->base_[i]);
+                }
+                const double dt_ms = emscripten_get_now() - t0_ms;
+                if (dt_ms > 0.0) {
+                    web_gfx_busy_us_.fetch_add(static_cast<std::uint64_t>(dt_ms * 1000.0), std::memory_order_relaxed);
+                }
+
+                delete[] list->base_;
+
+                if (presented) {
+                    break;
+                }
+            }
+
+            if (should_stop.load(std::memory_order_acquire)) {
+                web_finish_worker();
+                return;
+            }
+
+            if (presented) {
+                // Return control to the browser event loop so OffscreenCanvas commits
+                // the frame before any subsequent command list runs.
+                if (!list_queue.empty() && !web_timeout_pending_.exchange(true, std::memory_order_acq_rel)) {
+                    emscripten_set_timeout(&ogl_graphics_driver::web_timeout_callback, 0, this);
+                }
+                return;
+            }
+
+            if (list_queue.empty()) {
+                return;
+            }
+        }
+    }
+#endif
+
     void ogl_graphics_driver::run() {
+#if EKA2L1_PLATFORM(WEB)
+        web_worker_thread_ = pthread_self();
+        web_worker_ready_.store(true, std::memory_order_release);
+        emscripten_runtime_keepalive_push();
+        web_pump_commands();
+        if (should_stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        emscripten_exit_with_live_runtime();
+#else
         while (!should_stop) {
             std::optional<command_list> list = list_queue.pop();
 
@@ -2106,6 +2384,7 @@ namespace eka2l1::drivers {
 
             delete[] list->base_;
         }
+#endif
     }
 
     void ogl_graphics_driver::abort() {
@@ -2115,6 +2394,9 @@ namespace eka2l1::drivers {
             should_stop = true;
         }
         cond_.notify_all();
+#if EKA2L1_PLATFORM(WEB)
+        web_schedule_pump();
+#endif
     }
 
     void ogl_graphics_driver::wait_for(int *status) {
@@ -2126,6 +2408,7 @@ namespace eka2l1::drivers {
     }
 
     std::string ogl_graphics_driver::get_active_upscale_shader() const {
+        std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
         return active_upscale_shader_;
     }
 }

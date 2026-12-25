@@ -133,7 +133,11 @@ namespace eka2l1::arm {
 #if !EKA2L1_CPU_HAS_DYNARMIC
         if (requested == arm_emulator_type::dynarmic) {
             reason = "dynarmic is not compiled into this build";
+#if EKA2L1_PLATFORM(WEB)
+            resolved = arm_emulator_type::ekalynx;
+#else
             resolved = arm_emulator_type::dyncom;
+#endif
         }
 #endif
 #endif

@@ -216,6 +216,11 @@ namespace eka2l1 {
         io_component_type type;
         std::size_t size;
         std::uint64_t last_write = 0;
+
+        bool has_cached_uids = false;
+        std::array<std::uint32_t, 3> cached_uids{};
+        bool has_cached_sid = false;
+        std::uint32_t cached_sid = 0;
     };
 
     struct directory : public io_component {
@@ -312,6 +317,10 @@ namespace eka2l1 {
          * @brief Validate the filesystem for host to be able to use it.
          */
         virtual void validate_for_host() = 0;
+
+        virtual std::vector<std::string> get_accessed_archive_entries() const {
+            return {};
+        }
     };
 
     std::shared_ptr<abstract_file_system> create_physical_filesystem(const epocver ver, const std::string &product_code);
@@ -456,6 +465,8 @@ namespace eka2l1 {
         bool unwatch_directory(const std::int64_t handle);
 
         bool install_memory(memory_system *mem);
+
+        std::vector<std::string> get_accessed_rofs_entries() const;
     };
 
     symfile physical_file_proxy(const host_path &path, int mode);
@@ -493,4 +504,7 @@ namespace eka2l1 {
 
         std::uint64_t write(const void *buf, const std::uint64_t write_size) override;
     };
+
+    std::uint32_t get_vfs_write_seq();
+    void notify_vfs_write();
 }

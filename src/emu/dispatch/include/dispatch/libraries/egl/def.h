@@ -707,6 +707,7 @@ namespace eka2l1::dispatch {
         void remove_managed_surface_from_management(const egl_surface *surface);
 
         egl_surface *get_managed_surface(const std::uint32_t managed_handle);
+        bool has_window_surface_for_screen(const epoc::screen *scr);
 
         bool make_current(kernel::uid thread_id, const egl_context_handle handle);
         void clear_current(kernel::uid thread_id);

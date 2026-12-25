@@ -1,5 +1,6 @@
 #pragma once
 
+#include <common/platform.h>
 #include <common/vecx.h>
 #include <drivers/graphics/texture.h>
 
@@ -20,6 +21,9 @@ namespace eka2l1::drivers {
         int last_tex{ 0 };
         int last_active{ 0 };
         int last_binding{ 0 };
+#if EKA2L1_PLATFORM(WEB)
+        channel_swizzles swizzles_{ channel_swizzle::red, channel_swizzle::green, channel_swizzle::blue, channel_swizzle::alpha };
+#endif
 
         struct image {
             int dimensions;
@@ -81,6 +85,11 @@ namespace eka2l1::drivers {
         std::uint64_t driver_handle() override {
             return texture;
         }
+#if EKA2L1_PLATFORM(WEB)
+        const channel_swizzles &get_channel_swizzle() const {
+            return swizzles_;
+        }
+#endif
     };
     
     class ogl_renderbuffer: public renderbuffer {

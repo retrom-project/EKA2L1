@@ -267,8 +267,9 @@ namespace eka2l1 {
 
         std::uint8_t *ipc_context::get_descriptor_argument_ptr(int idx) {
             const ipc_arg_type arg_type = msg->args.get_arg_type(idx);
+            const bool is_eka1 = sys->get_kernel_system()->is_eka1();
 
-            if (sys->get_kernel_system()->is_eka1() || ((int)arg_type & (int)ipc_arg_type::flag_des)) {
+            if (is_eka1 || ((int)arg_type & (int)ipc_arg_type::flag_des)) {
                 kernel::process *own_pr = msg->own_thr->owning_process();
                 eka2l1::epoc::des8 *des = ptr<epoc::des8>(msg->args.args[idx]).get(own_pr);
 
@@ -276,7 +277,10 @@ namespace eka2l1 {
                     return nullptr;
                 }
 
-                return reinterpret_cast<std::uint8_t *>(des->get_pointer_raw(own_pr));
+                const std::size_t elem_size = (!is_eka1 && ((int)arg_type & (int)ipc_arg_type::flag_16b))
+                    ? sizeof(std::uint16_t)
+                    : 1;
+                return reinterpret_cast<std::uint8_t *>(des->get_pointer_raw(own_pr, elem_size));
             }
 
             return nullptr;

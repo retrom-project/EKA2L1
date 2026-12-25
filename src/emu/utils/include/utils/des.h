@@ -85,7 +85,7 @@ namespace eka2l1::epoc {
             info |= (dtype << 28);
         }
 
-        void *get_pointer_raw(eka2l1::kernel::process *pr);
+        void *get_pointer_raw(eka2l1::kernel::process *pr, std::size_t elem_size = 2);
 
         int assign_raw(eka2l1::kernel::process *pr, const std::uint8_t *data,
             const std::uint32_t size);
@@ -99,7 +99,7 @@ namespace eka2l1::epoc {
     struct desc : public desc_base {
     public:
         T *get_pointer(eka2l1::kernel::process *pr) {
-            return reinterpret_cast<T *>(get_pointer_raw(pr));
+            return reinterpret_cast<T *>(get_pointer_raw(pr, sizeof(T)));
         }
 
         std::basic_string<T> to_std_string(eka2l1::kernel::process *pr) {

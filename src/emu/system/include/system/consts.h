@@ -33,5 +33,8 @@ namespace eka2l1::preset {
         SYSTEM_CPU_HZ_BELLE = 1200000000
     };
 
-    static constexpr std::uint32_t MANUFACTURER_NOKIA_UID = 0x101F7E7B;
+    // Symbian HALData::TManufacturer enum values (hal_data.h).
+    static constexpr std::uint32_t MANUFACTURER_NOKIA_UID = 0x00000002;
+    static constexpr std::uint32_t MANUFACTURER_SONY_ERICSSON_UID = 0x101F6CED;
+    static constexpr std::uint32_t MANUFACTURER_SAMSUNG_UID = 0x101F7E7B;
 }

@@ -24,6 +24,10 @@
 #include <mem/common.h>
 #include <mem/page.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -49,12 +53,26 @@ namespace eka2l1::mem {
 
     class mmu_base;
 
+    class rom_pager {
+    public:
+        virtual ~rom_pager() = default;
+        virtual bool ensure_chunks(std::uint32_t first_chunk, std::uint32_t last_chunk) = 0;
+    };
+
     class control_base {
     protected:
         page_table_allocator *alloc_;
         config::state *conf_;
 
         arm::exclusive_monitor *exclusive_monitor_;
+
+        vm_address rom_pager_base_{ 0 };
+        std::size_t rom_pager_size_{ 0 };
+        const std::uint8_t *rom_pager_host_base_{ nullptr };
+        std::uint32_t rom_pager_chunk_shift_{ 0 };
+        std::uint32_t rom_pager_chunk_count_{ 0 };
+        const std::atomic<std::uint64_t> *rom_pager_loaded_bits_{ nullptr };
+        std::shared_ptr<rom_pager> rom_pager_;
 
     public:
         std::size_t page_size_bits_; ///< The number of bits of page size.
@@ -103,6 +121,93 @@ namespace eka2l1::mem {
         virtual void *get_host_pointer(const asid id, const vm_address addr) = 0;
 
         virtual page_info *get_page_info(const asid id, const vm_address addr) = 0;
+
+        void set_rom_pager(const vm_address rom_base, const std::uint8_t *host_base, const std::size_t rom_size,
+            const std::uint32_t chunk_shift, const std::atomic<std::uint64_t> *loaded_bits,
+            const std::uint32_t chunk_count, std::shared_ptr<rom_pager> pager) {
+            if (!pager || !host_base || !loaded_bits || rom_size == 0 || chunk_count == 0
+                || chunk_shift < 12 || chunk_shift > 20
+                || (((rom_size - 1) >> chunk_shift) >= chunk_count)) {
+                clear_rom_pager();
+                return;
+            }
+            rom_pager_base_ = rom_base;
+            rom_pager_host_base_ = host_base;
+            rom_pager_size_ = rom_size;
+            rom_pager_chunk_shift_ = chunk_shift;
+            rom_pager_chunk_count_ = chunk_count;
+            rom_pager_loaded_bits_ = loaded_bits;
+            rom_pager_ = std::move(pager);
+        }
+
+        void clear_rom_pager() {
+            rom_pager_.reset();
+            rom_pager_loaded_bits_ = nullptr;
+            rom_pager_host_base_ = nullptr;
+            rom_pager_base_ = 0;
+            rom_pager_size_ = 0;
+            rom_pager_chunk_shift_ = 0;
+            rom_pager_chunk_count_ = 0;
+        }
+
+        bool has_rom_pager() const {
+            return rom_pager_ != nullptr;
+        }
+
+        std::shared_ptr<rom_pager> get_rom_pager() const {
+            return rom_pager_;
+        }
+
+        inline bool ensure_rom_range(const vm_address addr, const std::size_t length = 1) {
+            if (!rom_pager_ || length == 0) {
+                return true;
+            }
+            const std::uint64_t rom_start = static_cast<std::uint64_t>(rom_pager_base_);
+            const std::uint64_t rom_end = rom_start + static_cast<std::uint64_t>(rom_pager_size_);
+            const std::uint64_t req_start = static_cast<std::uint64_t>(addr);
+            if (req_start >= rom_end) {
+                return true;
+            }
+            const std::uint64_t clamped_len = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(length), rom_end - req_start);
+            const std::uint64_t req_end = req_start + clamped_len;
+            if (req_end <= rom_start) {
+                return true;
+            }
+            const std::uint64_t ov_start = (req_start > rom_start ? req_start : rom_start) - rom_start;
+            const std::uint64_t ov_end = req_end - rom_start;
+            const std::uint32_t first_chunk = static_cast<std::uint32_t>(ov_start >> rom_pager_chunk_shift_);
+            const std::uint32_t last_chunk = static_cast<std::uint32_t>((ov_end - 1) >> rom_pager_chunk_shift_);
+            bool all_loaded = true;
+            for (std::uint32_t ci = first_chunk; ci <= last_chunk; ++ci) {
+                if ((rom_pager_loaded_bits_[ci >> 6].load(std::memory_order_acquire)
+                        & (1ULL << (ci & 63))) == 0) {
+                    all_loaded = false;
+                    break;
+                }
+            }
+            if (all_loaded) {
+                return true;
+            }
+            return rom_pager_->ensure_chunks(first_chunk, last_chunk);
+        }
+
+        inline bool ensure_rom_host_range(const void *host_ptr, const std::size_t length) {
+            if (!rom_pager_ || !host_ptr || length == 0) {
+                return true;
+            }
+            const auto ptr_val = reinterpret_cast<std::uintptr_t>(host_ptr);
+            const auto base_val = reinterpret_cast<std::uintptr_t>(rom_pager_host_base_);
+            if (ptr_val < base_val) {
+                return true;
+            }
+            const std::size_t offset = static_cast<std::size_t>(ptr_val - base_val);
+            if (offset >= rom_pager_size_) {
+                return true;
+            }
+            const std::size_t clamped = std::min<std::size_t>(length, rom_pager_size_ - offset);
+            return ensure_rom_range(rom_pager_base_ + static_cast<vm_address>(offset), clamped);
+        }
 
         virtual std::optional<std::uint32_t> read_dword_data_from(const asid from_id, const asid reader_id, const vm_address addr) {
             return std::nullopt;

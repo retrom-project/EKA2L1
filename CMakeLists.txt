@@ -13,6 +13,12 @@ else()
     set(EKA2L1_IOS OFF)
 endif()
 
+if (EMSCRIPTEN)
+    set(EKA2L1_WEB ON)
+else()
+    set(EKA2L1_WEB OFF)
+endif()
+
 set(EKA2L1_IOS_DEPLOYMENT_TARGET "16.0" CACHE STRING "Minimum iOS version to target")
 
 option(EKA2L1_BUILD_TOOLS "Build EKA2L1's tool" ON)
@@ -86,6 +92,33 @@ if (EKA2L1_IOS)
     set(EKA2L1_DEPLOY_DMG OFF CACHE BOOL "Disabled on iOS" FORCE)
     set(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE OFF CACHE BOOL "Disabled on iOS" FORCE)
     message(STATUS "iOS build: tools/tests/vulkan/patch/dmg/discord forced OFF; scripting is native-patch only (no LuaJIT)")
+endif()
+
+if (EKA2L1_WEB)
+    option(EKA2L1_WEB_ENABLE_FFMPEG "Build FFmpeg audio/video support on Web" OFF)
+
+    set(EKA2L1_CPU_DYNCOM_ONLY ON CACHE BOOL "Interpreter-only Web CPU (ekalynx/dyncom)" FORCE)
+    set(EKA2L1_BUILD_TOOLS OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_BUILD_TESTS OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_ENABLE_SCRIPTING_ABILITY ON CACHE BOOL "Native patches only on Web" FORCE)
+    set(EKA2L1_SCRIPTING_LUA OFF CACHE BOOL "No LuaJIT on Web" FORCE)
+    set(EKA2L1_BUILD_VULKAN_BACKEND OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_BUILD_PATCH OFF CACHE BOOL "Use checked-in prebuilt guest patches" FORCE)
+    set(EKA2L1_DEPLOY_DMG OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_ENABLE_QT_CAMERA OFF CACHE BOOL "Disabled on Web" FORCE)
+    set(EKA2L1_DYNCOM_VFP_TRACE OFF CACHE BOOL "Disable per-instruction VFP logs" FORCE)
+
+    foreach(arch ARM64 M68K MIPS PPC SPARC SYSZ XCORE X86 TMS320C64X M680X EVM MOS65XX WASM BPF RISCV SH TRICORE)
+        set(CAPSTONE_${arch}_SUPPORT OFF CACHE BOOL "Only guest ARM is required" FORCE)
+    endforeach()
+    set(CAPSTONE_ARM_SUPPORT ON CACHE BOOL "Guest ARM disassembly" FORCE)
+
+    add_compile_options(-pthread -fwasm-exceptions
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=/eka2l1"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/eka2l1-build")
+    add_link_options(-pthread -fwasm-exceptions)
+    message(STATUS "Web (Emscripten) build: ekalynx/dyncom CPU, native patches enabled (no LuaJIT), WebGL2 OffscreenCanvas")
 endif()
 
 

@@ -21,13 +21,10 @@
 
 #include <common/vecx.h>
 #include <dispatch/def.h>
+#include <drivers/camera/camera.h>
 #include <mem/ptr.h>
 #include <utils/des.h>
 #include <utils/reqsts.h>
-
-namespace eka2l1::drivers::camera {
-    struct info;
-}
 
 namespace eka2l1::dispatch {
     BRIDGE_FUNC_DISPATCHER(std::int32_t, ecam_number_of_cameras);

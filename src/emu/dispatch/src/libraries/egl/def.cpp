@@ -304,6 +304,18 @@ namespace eka2l1::dispatch {
         return (*res).get();
     }
 
+    bool egl_controller::has_window_surface_for_screen(const epoc::screen *scr) {
+        if (!scr) {
+            return false;
+        }
+        for (const auto &surface : dsurfaces_) {
+            if (surface && !surface->dead_pending_ && surface->backed_window_ && (surface->backed_screen_ == scr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void egl_controller::remove_context(const egl_context_handle handle) {
         auto *context_ptr = contexts_.get(handle);
         if (!context_ptr) {

@@ -396,6 +396,17 @@ namespace eka2l1 {
                 return block + ss->bitmap_data_header_size();
             }
 
+            if (block && ss && header_.bitmap_size >= header_.header_len) {
+                if (kernel_system *kern = ss->get_kernel_object_owner()) {
+                    if (memory_system *mem = kern->get_memory_system()) {
+                        const std::size_t sz = data_size();
+                        if (sz > 0 && !mem->ensure_rom_host_range(block, sz)) {
+                            return nullptr;
+                        }
+                    }
+                }
+            }
+
             return block;
         }
 
@@ -1090,9 +1101,19 @@ namespace eka2l1 {
             return ite->second;
         }
 
-        epoc::bitwise_bitmap *bws_bmp = eka2l1::ptr<epoc::bitwise_bitmap>(addr).get(kern->get_memory_system());
+        memory_system *mem = kern->get_memory_system();
+        if (!mem->ensure_rom_range(addr, sizeof(epoc::bitwise_bitmap))) {
+            return nullptr;
+        }
+        epoc::bitwise_bitmap *bws_bmp = eka2l1::ptr<epoc::bitwise_bitmap>(addr).get(mem);
         if (!bws_bmp || (bws_bmp->uid_ != epoc::bitwise_bitmap_uid)) {
             return nullptr;
+        }
+        if (bws_bmp->data_offset_ > 0 && bws_bmp->header_.bitmap_size >= bws_bmp->header_.header_len) {
+            const std::size_t span = static_cast<std::size_t>(bws_bmp->data_offset_) + bws_bmp->data_size();
+            if (!mem->ensure_rom_range(addr, span)) {
+                return nullptr;
+            }
         }
 
         // CFbsBitmap::DuplicateInRom() contract. No owning server, so the ROM data is never freed;

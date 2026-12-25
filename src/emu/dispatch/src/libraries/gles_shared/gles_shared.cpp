@@ -260,21 +260,39 @@ namespace eka2l1::dispatch {
             break;
 
         case GL_ALPHA_EMU:
+#if EKA2L1_PLATFORM(WEB)
+            format_out = drivers::texture_format::rgba;
+            internal_out = drivers::texture_format::rgba;
+            swizzles_out = { drivers::channel_swizzle::red, drivers::channel_swizzle::green, drivers::channel_swizzle::blue, drivers::channel_swizzle::alpha };
+#else
             format_out = drivers::texture_format::r;
             internal_out = drivers::texture_format::r8;
             swizzles_out = { drivers::channel_swizzle::zero, drivers::channel_swizzle::zero, drivers::channel_swizzle::zero, drivers::channel_swizzle::red };
+#endif
             break;
 
         case GL_LUMINANCE_EMU:
+#if EKA2L1_PLATFORM(WEB)
+            format_out = drivers::texture_format::rgba;
+            internal_out = drivers::texture_format::rgba;
+            swizzles_out = { drivers::channel_swizzle::red, drivers::channel_swizzle::green, drivers::channel_swizzle::blue, drivers::channel_swizzle::alpha };
+#else
             format_out = drivers::texture_format::r;
             internal_out = drivers::texture_format::r8;
             swizzles_out = { drivers::channel_swizzle::red, drivers::channel_swizzle::red, drivers::channel_swizzle::red, drivers::channel_swizzle::one };
+#endif
             break;
             
         case GL_LUMINANCE_ALPHA_EMU:
+#if EKA2L1_PLATFORM(WEB)
+            format_out = drivers::texture_format::rgba;
+            internal_out = drivers::texture_format::rgba;
+            swizzles_out = { drivers::channel_swizzle::red, drivers::channel_swizzle::green, drivers::channel_swizzle::blue, drivers::channel_swizzle::alpha };
+#else
             format_out = drivers::texture_format::rg;
             internal_out = drivers::texture_format::rg8;
             swizzles_out = { drivers::channel_swizzle::red, drivers::channel_swizzle::red, drivers::channel_swizzle::red, drivers::channel_swizzle::green };
+#endif
             break;
 
         default:
@@ -2413,6 +2431,61 @@ namespace eka2l1::dispatch {
         ctx->cmd_builder_.set_swizzle(tex->handle_value(), swizz[0], swizz[1], swizz[2], swizz[3]);
     }
 
+#if EKA2L1_PLATFORM(WEB)
+    static bool expand_legacy_es_texture_to_rgba(const std::uint32_t format, const std::uint32_t data_type,
+        const std::int32_t width, const std::int32_t height, const std::uint32_t unpack_alignment,
+        const void *src_pixels, std::vector<std::uint8_t> &out_rgba) {
+        if (data_type != GL_UNSIGNED_BYTE_EMU) {
+            return false;
+        }
+        if (format != GL_ALPHA_EMU && format != GL_LUMINANCE_EMU && format != GL_LUMINANCE_ALPHA_EMU) {
+            return false;
+        }
+        if (!src_pixels || width <= 0 || height <= 0) {
+            out_rgba.clear();
+            return true;
+        }
+        const std::size_t bpp = (format == GL_LUMINANCE_ALPHA_EMU) ? 2 : 1;
+        const std::size_t align = (unpack_alignment > 0) ? unpack_alignment : 1;
+        const std::size_t row_bytes = ((static_cast<std::size_t>(width) * bpp) + align - 1) & ~(align - 1);
+        out_rgba.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
+        const auto *src = reinterpret_cast<const std::uint8_t *>(src_pixels);
+        for (std::int32_t y = 0; y < height; ++y) {
+            const std::uint8_t *row = src + static_cast<std::size_t>(y) * row_bytes;
+            std::uint8_t *dst = out_rgba.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;
+            if (format == GL_ALPHA_EMU) {
+                for (std::int32_t x = 0; x < width; ++x) {
+                    dst[0] = 0;
+                    dst[1] = 0;
+                    dst[2] = 0;
+                    dst[3] = row[x];
+                    dst += 4;
+                }
+            } else if (format == GL_LUMINANCE_EMU) {
+                for (std::int32_t x = 0; x < width; ++x) {
+                    const std::uint8_t l = row[x];
+                    dst[0] = l;
+                    dst[1] = l;
+                    dst[2] = l;
+                    dst[3] = 255;
+                    dst += 4;
+                }
+            } else {
+                for (std::int32_t x = 0; x < width; ++x) {
+                    const std::uint8_t l = row[x * 2];
+                    const std::uint8_t a = row[x * 2 + 1];
+                    dst[0] = l;
+                    dst[1] = l;
+                    dst[2] = l;
+                    dst[3] = a;
+                    dst += 4;
+                }
+            }
+        }
+        return true;
+    }
+#endif
+
     BRIDGE_FUNC_LIBRARY(void, gl_tex_image_2d_emu, std::uint32_t target, std::int32_t level, std::int32_t internal_format,
         std::int32_t width, std::int32_t height, std::int32_t border, std::uint32_t format, std::uint32_t data_type,
         void *data_pixels) {
@@ -2473,7 +2546,17 @@ namespace eka2l1::dispatch {
         drivers::graphics_driver *drv = sys->get_graphics_driver();
         get_data_type_to_upload(internal_format_driver, format_driver, dtype, swizzles, format, data_type, drv->is_stricted());
 
-        const std::size_t needed_size = calculate_possible_upload_size(eka2l1::vec2(width, height), format, data_type, ctx->unpack_alignment_);
+        const void *upload_pixels = data_pixels;
+        std::size_t needed_size = calculate_possible_upload_size(eka2l1::vec2(width, height), format, data_type, ctx->unpack_alignment_);
+        std::uint32_t upload_alignment = ctx->unpack_alignment_;
+#if EKA2L1_PLATFORM(WEB)
+        std::vector<std::uint8_t> expanded_rgba;
+        if (expand_legacy_es_texture_to_rgba(format, data_type, width, height, ctx->unpack_alignment_, data_pixels, expanded_rgba)) {
+            upload_pixels = data_pixels ? expanded_rgba.data() : nullptr;
+            needed_size = data_pixels ? expanded_rgba.size() : 0;
+            upload_alignment = 4;
+        }
+#endif
 
         // TODO: border is ignored!
         if (!tex->handle_value()) {
@@ -2487,7 +2570,7 @@ namespace eka2l1::dispatch {
                 ctx->texture_pools_2d_.pop();
             } else {
                 drivers::handle new_h = drivers::create_texture(drv, dimension, static_cast<std::uint8_t>(level), internal_format_driver,
-                    format_driver, dtype, data_pixels, needed_size, eka2l1::vec3(width, height, 0), 0, ctx->unpack_alignment_);
+                    format_driver, dtype, upload_pixels, needed_size, eka2l1::vec3(width, height, 0), 0, upload_alignment);
 
                 if (!new_h) {
                     controller.push_error(ctx, GL_INVALID_OPERATION);
@@ -2501,7 +2584,7 @@ namespace eka2l1::dispatch {
 
         if (need_reinstantiate) {
             ctx->cmd_builder_.recreate_texture(tex->handle_value(), dimension, static_cast<std::uint8_t>(level), internal_format_driver,
-                format_driver, dtype, data_pixels, needed_size, eka2l1::vec3(width, height, 0), 0, ctx->unpack_alignment_);
+                format_driver, dtype, upload_pixels, needed_size, eka2l1::vec3(width, height, 0), 0, upload_alignment);
         }
 
         if (need_set_params) {
@@ -2577,10 +2660,20 @@ namespace eka2l1::dispatch {
 
         get_data_type_to_upload(internal_format_driver, format_driver, dtype, swizzles, format, data_type, sys->get_graphics_driver()->is_stricted());
 
-        const std::size_t needed_size = calculate_possible_upload_size(eka2l1::vec2(width, height), format, data_type, ctx->unpack_alignment_);
-        ctx->cmd_builder_.update_texture(tex->handle_value(), reinterpret_cast<const char*>(data_pixels), needed_size,
+        const void *upload_pixels = data_pixels;
+        std::size_t needed_size = calculate_possible_upload_size(eka2l1::vec2(width, height), format, data_type, ctx->unpack_alignment_);
+        std::uint32_t upload_alignment = ctx->unpack_alignment_;
+#if EKA2L1_PLATFORM(WEB)
+        std::vector<std::uint8_t> expanded_rgba;
+        if (expand_legacy_es_texture_to_rgba(format, data_type, width, height, ctx->unpack_alignment_, data_pixels, expanded_rgba)) {
+            upload_pixels = expanded_rgba.data();
+            needed_size = expanded_rgba.size();
+            upload_alignment = 4;
+        }
+#endif
+        ctx->cmd_builder_.update_texture(tex->handle_value(), reinterpret_cast<const char*>(upload_pixels), needed_size,
             static_cast<std::uint8_t>(level), format_driver, dtype, eka2l1::vec3(xoffset, yoffset, 0), eka2l1::vec3(width, height, 0),
-            0, ctx->unpack_alignment_);
+            0, upload_alignment);
 
         tex->set_mipmap_generated(false);
 
@@ -3475,6 +3568,10 @@ namespace eka2l1::dispatch {
         static constexpr std::int32_t RELOCATE_INDICES_THRESHOLD = 200;
 
         if (ctx->binded_element_array_buffer_handle_ == 0) {
+            if (!kern->get_memory_system()->ensure_rom_range(indices_ptr, size_ibuffer)) {
+                controller.push_error(ctx, GL_INVALID_VALUE);
+                return;
+            }
             indicies_data_raw = reinterpret_cast<std::uint8_t*>(kern->crr_process()->get_ptr_on_addr_space(indices_ptr));
  
             if (indicies_data_raw) {

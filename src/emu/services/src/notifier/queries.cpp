@@ -17,8 +17,11 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <common/platform.h>
 #include <services/notifier/queries.h>
+#if !EKA2L1_PLATFORM(WEB)
 #include <services/notifier/bluetooth.h>
+#endif
 #include <services/ui/plugins/keylocknof.h>
 #include <services/ui/plugins/notenof.h>
 
@@ -27,7 +30,9 @@ namespace eka2l1::epoc::notifier {
 #define ADD_PLUGIN(name) plugins.push_back(std::make_unique<name>(kern))
         ADD_PLUGIN(note_display_plugin);
         ADD_PLUGIN(keylock_plugin);
+#if !EKA2L1_PLATFORM(WEB)
         ADD_PLUGIN(bluetooth_device_selection_plugin);
+#endif
 #undef ADD_PLUGIN
 
         std::sort(plugins.begin(), plugins.end(), [](const plugin_instance &lhs, const plugin_instance &rhs) {
