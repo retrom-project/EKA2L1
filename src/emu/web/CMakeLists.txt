@@ -7,8 +7,8 @@ set(EKA2L1_WEB_PRELOAD_DIR "${CMAKE_CURRENT_BINARY_DIR}/preload")
 #   /resources/upscale/ -> upscale fragment shaders
 #   /patch/             -> prebuilt Symbian HLE patch DLLs and .map files
 file(GLOB EKA2L1_WEB_GLES_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/gles/*")
-file(GLOB EKA2L1_WEB_SWIZZLE_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/*.frag")
-file(GLOB EKA2L1_WEB_UPSCALE_SHADERS
+file(GLOB EKA2L1_WEB_SWIZZLE_SHADERS CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/*.frag")
+file(GLOB EKA2L1_WEB_UPSCALE_SHADERS CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/upscale/*.frag"
     "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/upscale/*.frag")
 file(GLOB EKA2L1_WEB_PATCH_FILES

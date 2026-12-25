@@ -244,10 +244,34 @@ namespace eka2l1::web {
         }
 
         void submit_screen_frame(
-            session &st, epoc::screen *scr, const bool is_dsa = false, const bool from_pause_refresh = false) {
+            session &st, epoc::screen *scr, const bool is_dsa = false, const bool from_pause_refresh = false,
+            const bool from_screen_callback = false) {
             if (!scr || !scr->screen_texture || !st.graphics || st.stop.load(std::memory_order_acquire)) {
                 return;
             }
+
+            // Maintain the global lock order (kern->lock() -> scr->screen_mutex -> st.present_mutex)
+            // when invoked outside window_server redraw/DSA callbacks so immediate internal redraws
+            // never race FreeType or window state.
+            kernel_system *kern = (!from_screen_callback && st.sys) ? st.sys->get_kernel_system() : nullptr;
+            struct scoped_kern_lock {
+                kernel_system *k = nullptr;
+                explicit scoped_kern_lock(kernel_system *ks) : k(ks) {
+                    if (k) {
+                        k->lock();
+                    }
+                }
+                ~scoped_kern_lock() {
+                    if (k) {
+                        k->unlock();
+                    }
+                }
+            } kern_guard(kern);
+            std::unique_lock<std::mutex> scr_guard;
+            if (!from_screen_callback) {
+                scr_guard = std::unique_lock<std::mutex>(scr->screen_mutex);
+            }
+
             std::lock_guard<std::mutex> lock(st.present_mutex);
             const double t_submit0 = emscripten_get_now();
             const int slot = st.present_slot;
@@ -311,7 +335,7 @@ namespace eka2l1::web {
                 nearest_internal = true;
                 break;
             case web_video_mode::smooth:
-                desired_shader = "5xBR-lv2";
+                desired_shader = "retrom_5xbr_lv2";
                 allow_internal_scale = has_egl;
                 nearest_internal = false;
                 break;
@@ -326,11 +350,31 @@ namespace eka2l1::web {
                 nearest_internal = false;
                 break;
             }
+            const float prev_scale = scr->display_scale_factor;
+            const bool prev_nearest = st.conf.nearest_neighbor_filtering;
             st.conf.nearest_neighbor_filtering = nearest_internal;
+
+            if (allow_internal_scale) {
+                // Prevent a stale DSA upscale-lock latch from blocking native high-res vector/EGL scaling.
+                scr->flags_ &= ~epoc::screen::FLAG_SCREEN_UPSCALE_FACTOR_LOCK;
+            }
 
             const float desired_internal_scale = allow_internal_scale ? surface_scale : 1.0f;
             scr->set_native_scale_factor(st.graphics.get(), desired_internal_scale, desired_internal_scale);
             scr->absolute_pos = { 0, 0 };
+
+            const bool internal_visual_changed =
+                (std::fabs(scr->display_scale_factor - prev_scale) > 1e-4f)
+                || (nearest_internal != prev_nearest);
+            if (internal_visual_changed && !dsa_screen && scr->screen_texture) {
+                // Re-render Symbian vector UI / FreeType fonts / surfaces immediately at the new
+                // internal scale and bitmap filter so paused Settings changes and static menus are crisp.
+                scr->flags_ |= epoc::screen::FLAG_SERVER_REDRAW_PENDING;
+                drivers::graphics_command_builder redraw_builder;
+                scr->redraw(redraw_builder, true);
+                auto redraw_cmds = redraw_builder.retrieve_command_list();
+                st.graphics->submit_command_list(redraw_cmds);
+            }
 
             if (output_size != st.last_surface_size) {
                 // Drain the other double-buffer slot before updating surface
@@ -399,6 +443,10 @@ namespace eka2l1::web {
                 break;
             }
 
+            builder.set_texture_addressing_mode(
+                scr->screen_texture, drivers::addressing_direction::s, drivers::addressing_option::clamp_to_edge);
+            builder.set_texture_addressing_mode(
+                scr->screen_texture, drivers::addressing_direction::t, drivers::addressing_option::clamp_to_edge);
             builder.set_texture_filter(scr->screen_texture, true, present_filter);
             builder.set_texture_filter(scr->screen_texture, false, present_filter);
             builder.draw_bitmap(scr->screen_texture, 0, dest, src, vec2(0, 0), static_cast<float>(rotation),
@@ -636,7 +684,7 @@ namespace eka2l1::web {
 
             for (auto *scr = st.winserv->get_screens(); scr; scr = scr->next) {
                 scr->add_screen_redraw_callback(&st, [](void *userdata, epoc::screen *target, bool is_dsa) {
-                    submit_screen_frame(*static_cast<session *>(userdata), target, is_dsa, false);
+                    submit_screen_frame(*static_cast<session *>(userdata), target, is_dsa, false, true);
                 });
                 scr->set_screen_mode(st.winserv, st.graphics.get(), scr->crr_mode);
             }
