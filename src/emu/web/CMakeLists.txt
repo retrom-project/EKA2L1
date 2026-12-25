@@ -7,8 +7,10 @@ set(EKA2L1_WEB_PRELOAD_DIR "${CMAKE_CURRENT_BINARY_DIR}/preload")
 #   /resources/upscale/ -> upscale fragment shaders
 #   /patch/             -> prebuilt Symbian HLE patch DLLs and .map files
 file(GLOB EKA2L1_WEB_GLES_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/gles/*")
-file(GLOB EKA2L1_WEB_SWIZZLE_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/*")
-file(GLOB EKA2L1_WEB_UPSCALE_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/upscale/*.frag")
+file(GLOB EKA2L1_WEB_SWIZZLE_SHADERS "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/*.frag")
+file(GLOB EKA2L1_WEB_UPSCALE_SHADERS
+    "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/upscale/*.frag"
+    "${CMAKE_SOURCE_DIR}/src/emu/drivers/resources/web/upscale/*.frag")
 file(GLOB EKA2L1_WEB_PATCH_FILES
     "${CMAKE_SOURCE_DIR}/src/patch/*/group/*.dll"
     "${CMAKE_SOURCE_DIR}/src/patch/*/group/*.map")
@@ -55,6 +57,7 @@ target_include_directories(eka2l1-web PRIVATE
     "${CMAKE_SOURCE_DIR}/src/emu/common/include"
     "${CMAKE_SOURCE_DIR}/src/emu/config/include"
     "${CMAKE_SOURCE_DIR}/src/emu/cpu/include"
+    "${CMAKE_SOURCE_DIR}/src/emu/dispatch/include"
     "${CMAKE_SOURCE_DIR}/src/emu/drivers/include"
     "${CMAKE_SOURCE_DIR}/src/emu/kernel/include"
     "${CMAKE_SOURCE_DIR}/src/emu/package/include"

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <dispatch/dispatcher.h>
 #include "session.h"
 
 #include <common/algorithm.h>
@@ -143,15 +144,58 @@ namespace eka2l1::web {
             }
         }
 
-        void record_frame_presented(session &st, const int width, const int height, const int rotation, const int ui_rot) {
+        web_video_mode sanitize_video_mode(const int raw) {
+            if (raw < static_cast<int>(web_video_mode::original)
+                || raw > static_cast<int>(web_video_mode::adaptive_sharpen)) {
+                return web_video_mode::pixel;
+            }
+            return static_cast<web_video_mode>(raw);
+        }
+
+        const char *video_mode_name(const web_video_mode mode) {
+            switch (mode) {
+            case web_video_mode::original:
+                return "original";
+            case web_video_mode::pixel:
+                return "pixel";
+            case web_video_mode::smooth:
+                return "smooth";
+            case web_video_mode::sharp_bilinear:
+                return "sharp-bilinear";
+            case web_video_mode::adaptive_sharpen:
+                return "adaptive-sharpen";
+            default:
+                return "pixel";
+            }
+        }
+
+        vec2 compute_output_surface_size(
+            const vec2 logical_size, const int req_w, const int req_h, const int max_edge) {
+            if (logical_size.x <= 0 || logical_size.y <= 0 || req_w <= 0 || req_h <= 0) {
+                return logical_size;
+            }
+            const int safe_max = std::max({ max_edge, logical_size.x, logical_size.y });
+            const int clamped_w = std::min(req_w, safe_max);
+            const int clamped_h = std::min(req_h, safe_max);
+            const double scale_x = static_cast<double>(clamped_w) / static_cast<double>(logical_size.x);
+            const double scale_y = static_cast<double>(clamped_h) / static_cast<double>(logical_size.y);
+            const double max_scale = std::min(
+                static_cast<double>(safe_max) / static_cast<double>(logical_size.x),
+                static_cast<double>(safe_max) / static_cast<double>(logical_size.y));
+            const double scale = std::clamp(std::min(scale_x, scale_y), 1.0, std::max(1.0, max_scale));
+            return {
+                std::max(logical_size.x, static_cast<int>(std::lround(logical_size.x * scale))),
+                std::max(logical_size.y, static_cast<int>(std::lround(logical_size.y * scale)))
+            };
+        }
+
+        void record_frame_presented(session &st, const int width, const int height, const int rotation,
+            const int ui_rot, const bool count_frame) {
             const double now_ms = emscripten_get_now();
             bool notify_first = false;
             bool notify_resize = false;
             {
                 std::lock_guard<std::mutex> lock(st.stats.mutex);
-                if (st.stats.total_frames == 0) {
-                    notify_first = true;
-                }
                 if (st.stats.screen_width != width || st.stats.screen_height != height || st.stats.screen_rotation != rotation) {
                     st.stats.screen_width = width;
                     st.stats.screen_height = height;
@@ -159,26 +203,31 @@ namespace eka2l1::web {
                     st.stats.ui_rotation = ui_rot;
                     notify_resize = true;
                 }
-                if (st.stats.last_present_ms > 0.0 && !st.paused.load(std::memory_order_relaxed)) {
-                    const double dt = now_ms - st.stats.last_present_ms;
-                    if (dt > 0.0 && dt < 5000.0) {
-                        st.stats.intervals_ms[st.stats.interval_cursor] = dt;
-                        st.stats.interval_cursor = (st.stats.interval_cursor + 1) % frame_stats::kWindow;
-                        if (st.stats.interval_count < frame_stats::kWindow) {
-                            ++st.stats.interval_count;
-                        }
-                    }
-                }
-                st.stats.last_present_ms = now_ms;
-                ++st.stats.total_frames;
-                st.presented_frames.store(st.stats.total_frames, std::memory_order_relaxed);
                 st.presented_width.store(width, std::memory_order_relaxed);
                 st.presented_height.store(height, std::memory_order_relaxed);
+                if (count_frame) {
+                    if (st.stats.total_frames == 0) {
+                        notify_first = true;
+                    }
+                    if (st.stats.last_present_ms > 0.0 && !st.paused.load(std::memory_order_relaxed)) {
+                        const double dt = now_ms - st.stats.last_present_ms;
+                        if (dt > 0.0 && dt < 5000.0) {
+                            st.stats.intervals_ms[st.stats.interval_cursor] = dt;
+                            st.stats.interval_cursor = (st.stats.interval_cursor + 1) % frame_stats::kWindow;
+                            if (st.stats.interval_count < frame_stats::kWindow) {
+                                ++st.stats.interval_count;
+                            }
+                        }
+                    }
+                    st.stats.last_present_ms = now_ms;
+                    ++st.stats.total_frames;
+                    st.presented_frames.store(st.stats.total_frames, std::memory_order_relaxed);
 
-                st.stats.timestamps_ms[st.stats.ts_head] = now_ms;
-                st.stats.ts_head = (st.stats.ts_head + 1) % st.stats.timestamps_ms.size();
-                if (st.stats.ts_count < st.stats.timestamps_ms.size()) {
-                    ++st.stats.ts_count;
+                    st.stats.timestamps_ms[st.stats.ts_head] = now_ms;
+                    st.stats.ts_head = (st.stats.ts_head + 1) % st.stats.timestamps_ms.size();
+                    if (st.stats.ts_count < st.stats.timestamps_ms.size()) {
+                        ++st.stats.ts_count;
+                    }
                 }
             }
             if (notify_resize) {
@@ -194,7 +243,8 @@ namespace eka2l1::web {
             }
         }
 
-        void submit_screen_frame(session &st, epoc::screen *scr) {
+        void submit_screen_frame(
+            session &st, epoc::screen *scr, const bool is_dsa = false, const bool from_pause_refresh = false) {
             if (!scr || !scr->screen_texture || !st.graphics || st.stop.load(std::memory_order_acquire)) {
                 return;
             }
@@ -218,10 +268,69 @@ namespace eka2l1::web {
             }
 
             const int rotation = (scr->ui_rotation + st.user_rotation.load(std::memory_order_relaxed)) % 360;
-            vec2 output_size = mode_size;
+            vec2 logical_size = mode_size;
             if (rotation % 180 != 0) {
-                std::swap(output_size.x, output_size.y);
+                std::swap(logical_size.x, logical_size.y);
             }
+
+            const int req_w = st.target_surface_width.load(std::memory_order_relaxed);
+            const int req_h = st.target_surface_height.load(std::memory_order_relaxed);
+            const int max_edge = std::min<int>(4096, static_cast<int>(st.graphics->max_texture_size()));
+            const vec2 output_size = compute_output_surface_size(logical_size, req_w, req_h, max_edge);
+
+            const float surface_scale = std::max(1.0f, std::min(
+                static_cast<float>(output_size.x) / static_cast<float>(logical_size.x),
+                static_cast<float>(output_size.y) / static_cast<float>(logical_size.y)));
+
+            bool has_egl = false;
+            if (st.sys) {
+                if (auto *dp = st.sys->get_dispatcher()) {
+                    has_egl = dp->get_egl_controller().has_window_surface_for_screen(scr);
+                }
+            }
+            if (!from_pause_refresh) {
+                st.last_frame_was_dsa = is_dsa;
+            }
+            const bool dsa_screen = (is_dsa || st.last_frame_was_dsa
+                || (scr->active_dsa_count_ > 0) || scr->direct_framebuffer_mapped) && !has_egl;
+
+            const web_video_mode vmode = sanitize_video_mode(st.video_mode.load(std::memory_order_relaxed));
+            const char *desired_shader = "Default";
+            bool allow_internal_scale = !dsa_screen;
+            bool nearest_internal = true;
+
+            switch (vmode) {
+            case web_video_mode::original:
+                desired_shader = "Default";
+                allow_internal_scale = !dsa_screen;
+                nearest_internal = false;
+                break;
+            case web_video_mode::pixel:
+                desired_shader = "Default";
+                allow_internal_scale = !dsa_screen;
+                nearest_internal = true;
+                break;
+            case web_video_mode::smooth:
+                desired_shader = "5xBR-lv2";
+                allow_internal_scale = has_egl;
+                nearest_internal = false;
+                break;
+            case web_video_mode::sharp_bilinear:
+                desired_shader = "retrom_sharp_bilinear";
+                allow_internal_scale = !dsa_screen;
+                nearest_internal = true;
+                break;
+            case web_video_mode::adaptive_sharpen:
+                desired_shader = "retrom_adaptive_sharpen";
+                allow_internal_scale = !dsa_screen;
+                nearest_internal = false;
+                break;
+            }
+            st.conf.nearest_neighbor_filtering = nearest_internal;
+
+            const float desired_internal_scale = allow_internal_scale ? surface_scale : 1.0f;
+            scr->set_native_scale_factor(st.graphics.get(), desired_internal_scale, desired_internal_scale);
+            scr->absolute_pos = { 0, 0 };
 
             if (output_size != st.last_surface_size) {
                 // Drain the other double-buffer slot before updating surface
@@ -232,6 +341,10 @@ namespace eka2l1::web {
                 }
                 st.graphics->update_surface_size(output_size);
                 st.last_surface_size = output_size;
+            }
+
+            if (st.graphics->get_active_upscale_shader() != desired_shader) {
+                st.graphics->set_upscale_shader(desired_shader);
             }
 
             drivers::graphics_command_builder builder;
@@ -253,27 +366,43 @@ namespace eka2l1::web {
             rect src;
             src.top = { 0, 0 };
             src.size = mode_size * scr->display_scale_factor;
+            src.size.x = std::max(1, src.size.x);
+            src.size.y = std::max(1, src.size.y);
 
             rect dest;
             dest.top = { 0, 0 };
             dest.size = output_size;
-
-            scr->set_native_scale_factor(st.graphics.get(), 1.0f, 1.0f);
-            scr->absolute_pos = { 0, 0 };
 
             drivers::advance_draw_pos_around_origin(dest, rotation);
             if (rotation % 180 != 0) {
                 std::swap(dest.size.x, dest.size.y);
             }
 
-            std::uint32_t flags = 0;
-            if (scr->flags_ & epoc::screen::FLAG_SCREEN_UPSCALE_FACTOR_LOCK) {
-                flags |= drivers::bitmap_draw_flag_use_upscale_shader;
+            const float present_scale = std::min(
+                static_cast<float>(dest.size.x) / static_cast<float>(src.size.x),
+                static_cast<float>(dest.size.y) / static_cast<float>(src.size.y));
+
+            drivers::filter_option present_filter = drivers::filter_option::linear;
+            switch (vmode) {
+            case web_video_mode::pixel:
+                present_filter = drivers::filter_option::nearest;
+                break;
+            case web_video_mode::smooth:
+                present_filter = (present_scale >= 1.6f)
+                    ? drivers::filter_option::nearest
+                    : drivers::filter_option::linear;
+                break;
+            case web_video_mode::original:
+            case web_video_mode::sharp_bilinear:
+            case web_video_mode::adaptive_sharpen:
+                present_filter = drivers::filter_option::linear;
+                break;
             }
 
-            builder.set_texture_filter(scr->screen_texture, true, drivers::filter_option::nearest);
-            builder.set_texture_filter(scr->screen_texture, false, drivers::filter_option::nearest);
-            builder.draw_bitmap(scr->screen_texture, 0, dest, src, vec2(0, 0), static_cast<float>(rotation), flags);
+            builder.set_texture_filter(scr->screen_texture, true, present_filter);
+            builder.set_texture_filter(scr->screen_texture, false, present_filter);
+            builder.draw_bitmap(scr->screen_texture, 0, dest, src, vec2(0, 0), static_cast<float>(rotation),
+                drivers::bitmap_draw_flag_use_upscale_shader);
             builder.load_backup_state();
 
             st.present_status[slot] = -100;
@@ -282,11 +411,17 @@ namespace eka2l1::web {
             st.graphics->submit_command_list(commands);
             st.present_slot ^= 1;
 
+            st.presented_surface_width.store(output_size.x, std::memory_order_relaxed);
+            st.presented_surface_height.store(output_size.y, std::memory_order_relaxed);
+            st.presented_display_scale.store(scr->display_scale_factor, std::memory_order_relaxed);
+            st.presented_has_egl.store(has_egl, std::memory_order_relaxed);
+            st.presented_is_dsa.store(dsa_screen, std::memory_order_relaxed);
+
             const double t_submit1 = emscripten_get_now();
             if (t_submit1 > t_submit0) {
                 st.present_submit_us.fetch_add(static_cast<std::uint64_t>((t_submit1 - t_submit0) * 1000.0), std::memory_order_relaxed);
             }
-            record_frame_presented(st, output_size.x, output_size.y, rotation, scr->ui_rotation);
+            record_frame_presented(st, logical_size.x, logical_size.y, rotation, scr->ui_rotation, !from_pause_refresh);
         }
 
         void spawn_graphics_worker(session &st) {
@@ -342,6 +477,8 @@ namespace eka2l1::web {
             st.running_thread_id = 0;
             st.running_app_uid = 0;
             st.needs_reboot_before_launch = false;
+            st.last_frame_was_dsa = false;
+            st.last_surface_size = { 0, 0 };
             st.present_status[0] = 0;
             st.present_status[1] = 0;
             st.present_slot = 0;
@@ -498,8 +635,8 @@ namespace eka2l1::web {
             st.winserv->set_key_block_active(false);
 
             for (auto *scr = st.winserv->get_screens(); scr; scr = scr->next) {
-                scr->add_screen_redraw_callback(&st, [](void *userdata, epoc::screen *target, bool /*is_dsa*/) {
-                    submit_screen_frame(*static_cast<session *>(userdata), target);
+                scr->add_screen_redraw_callback(&st, [](void *userdata, epoc::screen *target, bool is_dsa) {
+                    submit_screen_frame(*static_cast<session *>(userdata), target, is_dsa, false);
                 });
                 scr->set_screen_mode(st.winserv, st.graphics.get(), scr->crr_mode);
             }
@@ -926,9 +1063,9 @@ namespace eka2l1::web {
 
                 deliver_inputs(st);
 
-                if (st.rotation_dirty.exchange(false, std::memory_order_acq_rel) && st.winserv) {
+                if (st.present_dirty.exchange(false, std::memory_order_acq_rel) && st.winserv) {
                     if (auto *scr = st.winserv->get_screens()) {
-                        submit_screen_frame(st, scr);
+                        submit_screen_frame(st, scr, st.last_frame_was_dsa, false);
                     }
                 }
 
@@ -939,13 +1076,25 @@ namespace eka2l1::web {
                     }
                     emit_event("paused", "{}");
                     while (st.paused.load(std::memory_order_acquire) && !st.stop.load(std::memory_order_acquire)) {
-                        std::unique_lock<std::mutex> lock(st.cmd_mutex);
-                        st.cmd_cv.wait_for(lock, std::chrono::milliseconds(16), [&st]() {
-                            return st.stop.load(std::memory_order_acquire)
-                                || !st.paused.load(std::memory_order_acquire)
-                                || !st.cmd_queue.empty();
-                        });
-                        if (!st.cmd_queue.empty()) {
+                        bool need_present = false;
+                        bool has_cmd = false;
+                        {
+                            std::unique_lock<std::mutex> lock(st.cmd_mutex);
+                            st.cmd_cv.wait_for(lock, std::chrono::milliseconds(16), [&st]() {
+                                return st.stop.load(std::memory_order_acquire)
+                                    || !st.paused.load(std::memory_order_acquire)
+                                    || !st.cmd_queue.empty()
+                                    || st.present_dirty.load(std::memory_order_acquire);
+                            });
+                            has_cmd = !st.cmd_queue.empty();
+                            need_present = st.present_dirty.exchange(false, std::memory_order_acq_rel);
+                        }
+                        if (need_present && !st.stop.load(std::memory_order_acquire) && st.winserv) {
+                            if (auto *scr = st.winserv->get_screens()) {
+                                submit_screen_frame(st, scr, st.last_frame_was_dsa, true);
+                            }
+                        }
+                        if (has_cmd) {
                             break;
                         }
                     }
@@ -1416,7 +1565,32 @@ extern "C" {
         }
         const int norm = ((degrees % 360) + 360) % 360;
         st->user_rotation.store(norm, std::memory_order_relaxed);
-        st->rotation_dirty.store(true, std::memory_order_release);
+        st->present_dirty.store(true, std::memory_order_release);
+        st->cmd_cv.notify_one();
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_video_mode(int mode) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            return;
+        }
+        const auto sanitized = eka2l1::web::sanitize_video_mode(mode);
+        st->video_mode.store(static_cast<int>(sanitized), std::memory_order_relaxed);
+        st->present_dirty.store(true, std::memory_order_release);
+        st->cmd_cv.notify_one();
+        eka2l1::web::break_core_idling(*st);
+    }
+
+    EMSCRIPTEN_KEEPALIVE void eka2l1_web_set_render_surface_size(int max_width, int max_height) {
+        auto *st = eka2l1::web::g_session.get();
+        if (!st) {
+            return;
+        }
+        st->target_surface_width.store(std::max(0, max_width), std::memory_order_relaxed);
+        st->target_surface_height.store(std::max(0, max_height), std::memory_order_relaxed);
+        st->present_dirty.store(true, std::memory_order_release);
+        st->cmd_cv.notify_one();
         eka2l1::web::break_core_idling(*st);
     }
 
@@ -1529,6 +1703,12 @@ extern "C" {
             }
         }
 
+        std::string active_shader;
+        if (st->graphics) {
+            active_shader = st->graphics->get_active_upscale_shader();
+        }
+        const auto active_vmode = eka2l1::web::sanitize_video_mode(st->video_mode.load(std::memory_order_relaxed));
+
         std::ostringstream out;
         out << "{\"initialized\":true"
             << ",\"mounted\":" << (st->mounted.load(std::memory_order_relaxed) ? "true" : "false")
@@ -1549,6 +1729,13 @@ extern "C" {
             << ",\"screenWidth\":" << sw
             << ",\"screenHeight\":" << sh
             << ",\"screenRotation\":" << srot
+            << ",\"surfaceWidth\":" << st->presented_surface_width.load(std::memory_order_relaxed)
+            << ",\"surfaceHeight\":" << st->presented_surface_height.load(std::memory_order_relaxed)
+            << ",\"displayScaleFactor\":" << st->presented_display_scale.load(std::memory_order_relaxed)
+            << ",\"videoMode\":" << eka2l1::web::json_escape(eka2l1::web::video_mode_name(active_vmode))
+            << ",\"upscaleShader\":" << eka2l1::web::json_escape(active_shader)
+            << ",\"hasEglSurface\":" << (st->presented_has_egl.load(std::memory_order_relaxed) ? "true" : "false")
+            << ",\"isDsa\":" << (st->presented_is_dsa.load(std::memory_order_relaxed) ? "true" : "false")
             << ",\"guestReservedBytes\":" << vmem.reserved_bytes
             << ",\"guestCommittedBytes\":" << vmem.committed_bytes
             << ",\"mallocArenaBytes\":" << static_cast<std::size_t>(mi.arena)

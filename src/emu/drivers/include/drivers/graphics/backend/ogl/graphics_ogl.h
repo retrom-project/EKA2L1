@@ -40,7 +40,9 @@
 #endif
 
 #include <memory>
+#include <mutex>
 #include <queue>
+#include <unordered_map>
 
 namespace eka2l1::drivers {
     struct ogl_state {
@@ -76,11 +78,26 @@ namespace eka2l1::drivers {
     class ogl_graphics_driver : public shared_graphics_driver {
         eka2l1::request_queue<command_list> list_queue;
 
+        struct cached_upscale_program {
+            std::unique_ptr<ogl_shader_program> program;
+            GLint color_loc = -1;
+            GLint proj_loc = -1;
+            GLint model_loc = -1;
+            GLint texel_delta_loc = -1;
+            GLint pixel_delta_loc = -1;
+#if EKA2L1_PLATFORM(WEB)
+            GLint tex_swizzle_loc = -1;
+#endif
+            GLint in_position_loc = -1;
+            GLint in_texcoord_loc = -1;
+        };
+
         std::unique_ptr<ogl_shader_program> sprite_program;
         std::unique_ptr<ogl_shader_program> brush_program;
         std::unique_ptr<ogl_shader_program> mask_program;
         std::unique_ptr<ogl_shader_program> pen_program;
-        std::unique_ptr<ogl_shader_program> upscale_program;
+        std::unordered_map<std::string, cached_upscale_program> upscale_program_cache_;
+        ogl_shader_program *upscale_program = nullptr;
 
         GLuint sprite_vao;
         GLuint sprite_vbo;
@@ -149,7 +166,8 @@ namespace eka2l1::drivers {
         GLuint index_buffer_current_;
 
         void *new_surface;
-        eka2l1::vec2 new_surface_size_;
+        std::mutex surface_size_mutex_;
+        eka2l1::vec2 new_surface_size_{ -1, -1 };
 
         bool is_gles;
         const bool force_bgra_conversion_;
@@ -162,8 +180,10 @@ namespace eka2l1::drivers {
 
         std::uint32_t feature_flags_;
         std::unique_ptr<graphics::gl_context> context_;
+        mutable std::mutex upscale_shader_mutex_;
         std::string pending_upscale_shader_;
         std::string active_upscale_shader_;
+        std::string compiled_upscale_shader_;
 
         float anisotrophy_max_;
         float point_size_range_[2] = { 1.0f, 1.0f };
@@ -231,6 +251,7 @@ namespace eka2l1::drivers {
         void save_gl_state();
         void load_gl_state();
 
+        void apply_upscale_program(const std::string &name, const cached_upscale_program &entry);
         void commit_upscale_shader_change();
 
     public:

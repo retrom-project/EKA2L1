@@ -26,6 +26,14 @@
 #include <vector>
 
 namespace eka2l1::web {
+    enum class web_video_mode : int {
+        original = 0,
+        pixel = 1,
+        smooth = 2,
+        sharp_bilinear = 3,
+        adaptive_sharpen = 4
+    };
+
     enum class command_kind {
         install_rom,
         install_archive,
@@ -96,11 +104,20 @@ namespace eka2l1::web {
         std::atomic<bool> mounted{ false };
         std::atomic<bool> paused{ false };
         std::atomic<int> user_rotation{ 0 };
-        std::atomic<bool> rotation_dirty{ false };
+        std::atomic<int> video_mode{ static_cast<int>(web_video_mode::pixel) };
+        std::atomic<int> target_surface_width{ 0 };
+        std::atomic<int> target_surface_height{ 0 };
+        std::atomic<bool> present_dirty{ false };
         std::atomic<std::uint64_t> loop_ticks{ 0 };
         std::atomic<std::uint64_t> presented_frames{ 0 };
         std::atomic<int> presented_width{ 0 };
         std::atomic<int> presented_height{ 0 };
+        std::atomic<int> presented_surface_width{ 0 };
+        std::atomic<int> presented_surface_height{ 0 };
+        std::atomic<float> presented_display_scale{ 1.0f };
+        std::atomic<bool> presented_has_egl{ false };
+        std::atomic<bool> presented_is_dsa{ false };
+        bool last_frame_was_dsa = false;
         std::atomic<std::uint64_t> guest_instructions{ 0 };
         std::atomic<std::uint64_t> guest_active_us{ 0 };
         std::atomic<std::uint64_t> present_wait_us{ 0 };

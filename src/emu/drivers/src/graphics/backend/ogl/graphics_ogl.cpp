@@ -269,6 +269,9 @@ namespace eka2l1::drivers {
         brush_program.reset();
         mask_program.reset();
         pen_program.reset();
+        upscale_program = nullptr;
+        upscale_program_cache_.clear();
+        compiled_upscale_shader_.clear();
 
         GLuint vao_to_del[3] = { sprite_vao, brush_vao, pen_vao };
         GLuint vbo_to_del[3] = { sprite_vbo, brush_vbo, pen_vbo };
@@ -295,7 +298,9 @@ namespace eka2l1::drivers {
         brush_program.reset();
         mask_program.reset();
         pen_program.reset();
-        upscale_program.reset();
+        upscale_program = nullptr;
+        upscale_program_cache_.clear();
+        compiled_upscale_shader_.clear();
 
         if (sprite_vao || brush_vao || pen_vao) {
             GLuint vao_to_del[3] = { sprite_vao, brush_vao, pen_vao };
@@ -404,11 +409,11 @@ namespace eka2l1::drivers {
         mask_program = std::make_unique<ogl_shader_program>();
         brush_program = std::make_unique<ogl_shader_program>();
         pen_program = std::make_unique<ogl_shader_program>();
-        upscale_program = std::make_unique<ogl_shader_program>();
+        auto default_upscale = std::make_unique<ogl_shader_program>();
 
         sprite_program->create(this, sprite_norm_vertex_module.get(), sprite_norm_fragment_module.get());
         mask_program->create(this, sprite_norm_vertex_module.get(), sprite_mask_fragment_module.get());
-        upscale_program->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get());
+        default_upscale->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get());
         brush_program->create(this, brush_vertex_module.get(), brush_fragment_module.get());
         pen_program->create(this, pen_vertex_module.get(), pen_fragment_module.get());
 
@@ -479,16 +484,20 @@ namespace eka2l1::drivers {
         in_position_loc = is_stricted() ? 0 : sprite_program->get_attrib_location("in_position").value_or(-1);
         in_texcoord_loc = is_stricted() ? 1 : sprite_program->get_attrib_location("in_texcoord").value_or(-1);
 
-        color_upscaled_loc = upscale_program->get_uniform_location("u_color").value_or(-1);
-        proj_upscaled_loc = upscale_program->get_uniform_location("u_proj").value_or(-1);
-        model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
-        texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
-        pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
+        cached_upscale_program default_entry;
+        default_entry.color_loc = default_upscale->get_uniform_location("u_color").value_or(-1);
+        default_entry.proj_loc = default_upscale->get_uniform_location("u_proj").value_or(-1);
+        default_entry.model_loc = default_upscale->get_uniform_location("u_model").value_or(-1);
+        default_entry.texel_delta_loc = default_upscale->get_uniform_location("u_texelDelta").value_or(-1);
+        default_entry.pixel_delta_loc = default_upscale->get_uniform_location("u_pixelDelta").value_or(-1);
 #if EKA2L1_PLATFORM(WEB)
-        upscaled_tex_swizzle_loc = upscale_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+        default_entry.tex_swizzle_loc = default_upscale->get_uniform_location("u_tex_swizzle").value_or(-1);
 #endif
-        in_position_loc_upscale = is_stricted() ? 0 : upscale_program->get_attrib_location("in_position").value_or(-1);
-        in_texcoord_loc_upscale = is_stricted() ? 1 : upscale_program->get_attrib_location("in_texcoord").value_or(-1);
+        default_entry.in_position_loc = is_stricted() ? 0 : default_upscale->get_attrib_location("in_position").value_or(-1);
+        default_entry.in_texcoord_loc = is_stricted() ? 1 : default_upscale->get_attrib_location("in_texcoord").value_or(-1);
+        default_entry.program = std::move(default_upscale);
+        auto [it, _] = upscale_program_cache_.insert_or_assign("Default", std::move(default_entry));
+        apply_upscale_program("Default", it->second);
 
         color_loc_brush = brush_program->get_uniform_location("u_color").value_or(-1);
         proj_loc_brush = brush_program->get_uniform_location("u_proj").value_or(-1);
@@ -516,18 +525,52 @@ namespace eka2l1::drivers {
         viewport_loc_pen = pen_program->get_uniform_location("u_viewport").value_or(-1);
     }
 
+    void ogl_graphics_driver::apply_upscale_program(const std::string &name, const cached_upscale_program &entry) {
+        upscale_program = entry.program.get();
+        color_upscaled_loc = entry.color_loc;
+        proj_upscaled_loc = entry.proj_loc;
+        model_upscaled_loc = entry.model_loc;
+        texel_delta_upscaled_loc_ = entry.texel_delta_loc;
+        pixel_delta_upscaled_loc_ = entry.pixel_delta_loc;
+#if EKA2L1_PLATFORM(WEB)
+        upscaled_tex_swizzle_loc = entry.tex_swizzle_loc;
+#endif
+        in_position_loc_upscale = entry.in_position_loc;
+        in_texcoord_loc_upscale = entry.in_texcoord_loc;
+        compiled_upscale_shader_ = name;
+    }
+
     void ogl_graphics_driver::commit_upscale_shader_change() {
-        if (pending_upscale_shader_.empty()) {
+        std::string requested;
+        {
+            std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+            if (pending_upscale_shader_.empty()) {
+                return;
+            }
+            requested = std::move(pending_upscale_shader_);
+            pending_upscale_shader_.clear();
+        }
+
+        if (requested == "default") {
+            requested = "Default";
+        }
+
+        if (upscale_program && (requested == compiled_upscale_shader_)) {
+            return;
+        }
+
+        if (auto cached = upscale_program_cache_.find(requested); cached != upscale_program_cache_.end()) {
+            apply_upscale_program(requested, cached->second);
             return;
         }
 
         std::string extra_header = "";
 
         host_path shader_file;
-        if ((pending_upscale_shader_ == "default") || (pending_upscale_shader_ == "Default")) {
+        if (requested == "Default") {
             shader_file = host_path(sprite_upscaled_f_path);
         } else {
-            shader_file = host_path("resources/upscale/").join(pending_upscale_shader_ + ".frag");
+            shader_file = host_path("resources/upscale/").join(requested + ".frag");
             if (is_gles) {
                 extra_header = "#version 300 es\n";
             } else {
@@ -541,34 +584,36 @@ namespace eka2l1::drivers {
         auto upscale_program_new = std::make_unique<ogl_shader_program>();
 
         if (!upscale_program_new->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get())) {
-            pending_upscale_shader_.clear();
+            LOG_ERROR(DRIVER_GRAPHICS, "Failed to compile/link upscale shader '{}', keeping '{}'", requested, compiled_upscale_shader_);
+            std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+            if (pending_upscale_shader_.empty()) {
+                active_upscale_shader_ = compiled_upscale_shader_.empty() ? "Default" : compiled_upscale_shader_;
+            }
             return;
         }
 
-        upscale_program = std::move(upscale_program_new);
-
-        color_upscaled_loc = upscale_program->get_uniform_location("u_color").value_or(-1);
-        proj_upscaled_loc = upscale_program->get_uniform_location("u_proj").value_or(-1);
-        model_upscaled_loc = upscale_program->get_uniform_location("u_model").value_or(-1);
-        texel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_texelDelta").value_or(-1);
-        pixel_delta_upscaled_loc_ = upscale_program->get_uniform_location("u_pixelDelta").value_or(-1);
+        cached_upscale_program entry;
+        entry.color_loc = upscale_program_new->get_uniform_location("u_color").value_or(-1);
+        entry.proj_loc = upscale_program_new->get_uniform_location("u_proj").value_or(-1);
+        entry.model_loc = upscale_program_new->get_uniform_location("u_model").value_or(-1);
+        entry.texel_delta_loc = upscale_program_new->get_uniform_location("u_texelDelta").value_or(-1);
+        entry.pixel_delta_loc = upscale_program_new->get_uniform_location("u_pixelDelta").value_or(-1);
 #if EKA2L1_PLATFORM(WEB)
-        upscaled_tex_swizzle_loc = upscale_program->get_uniform_location("u_tex_swizzle").value_or(-1);
+        entry.tex_swizzle_loc = upscale_program_new->get_uniform_location("u_tex_swizzle").value_or(-1);
 #endif
-        in_position_loc_upscale = upscale_program->get_attrib_location("in_position").value_or(-1);
-        in_texcoord_loc_upscale = upscale_program->get_attrib_location("in_texcoord").value_or(-1);
+        entry.in_position_loc = is_stricted() ? 0 : upscale_program_new->get_attrib_location("in_position").value_or(-1);
+        entry.in_texcoord_loc = is_stricted() ? 1 : upscale_program_new->get_attrib_location("in_texcoord").value_or(-1);
+        entry.program = std::move(upscale_program_new);
 
-        pending_upscale_shader_.clear();
+        auto [it, _] = upscale_program_cache_.insert_or_assign(requested, std::move(entry));
+        apply_upscale_program(requested, it->second);
     }
 
     void ogl_graphics_driver::set_upscale_shader(const std::string &name) {
-        if (name.empty()) {
-            pending_upscale_shader_ = "Default";
-            active_upscale_shader_ = "Default";
-        } else {
-            pending_upscale_shader_ = name;
-            active_upscale_shader_ = name;
-        }
+        std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
+        const std::string normalized = (name.empty() || (name == "default")) ? "Default" : name;
+        pending_upscale_shader_ = normalized;
+        active_upscale_shader_ = normalized;
     }
 
     void ogl_graphics_driver::bind_swapchain_framebuf() {
@@ -577,9 +622,16 @@ namespace eka2l1::drivers {
             surface_update_needed = false;
         }
 
-        if ((new_surface_size_.x > 0) && (new_surface_size_.y > 0)) {
-            context_->update(static_cast<std::uint32_t>(new_surface_size_.x), static_cast<std::uint32_t>(new_surface_size_.y));
-            new_surface_size_ = { -1, -1 };
+        eka2l1::vec2 pending_size{ -1, -1 };
+        {
+            std::lock_guard<std::mutex> lock(surface_size_mutex_);
+            if ((new_surface_size_.x > 0) && (new_surface_size_.y > 0)) {
+                pending_size = new_surface_size_;
+                new_surface_size_ = { -1, -1 };
+            }
+        }
+        if ((pending_size.x > 0) && (pending_size.y > 0)) {
+            context_->update(static_cast<std::uint32_t>(pending_size.x), static_cast<std::uint32_t>(pending_size.y));
         }
 
         // On iOS, there is no default framebuffer; the EAGL context owns the
@@ -594,6 +646,7 @@ namespace eka2l1::drivers {
     }
 
     void ogl_graphics_driver::update_surface_size(const eka2l1::vec2 &new_size) {
+        std::lock_guard<std::mutex> lock(surface_size_mutex_);
         new_surface_size_ = new_size;
     }
 
@@ -870,16 +923,25 @@ namespace eka2l1::drivers {
         const GLfloat color[] = { 255.0f, 255.0f, 255.0f, 255.0f };
 
         if (flags & bitmap_draw_flag_use_upscale_shader) {
-            glUniformMatrix4fv(model_upscaled_loc, 1, false, glm::value_ptr(model_matrix));
-            glUniformMatrix4fv(proj_upscaled_loc, 1, false, glm::value_ptr(projection_matrix));
-
-            glUniform4fv(color_upscaled_loc, 1, color);
+            if (model_upscaled_loc >= 0) {
+                glUniformMatrix4fv(model_upscaled_loc, 1, false, glm::value_ptr(model_matrix));
+            }
+            if (proj_upscaled_loc >= 0) {
+                glUniformMatrix4fv(proj_upscaled_loc, 1, false, glm::value_ptr(projection_matrix));
+            }
+            if (color_upscaled_loc >= 0) {
+                glUniform4fv(color_upscaled_loc, 1, color);
+            }
 
             float texel_delta[2] = { 1.0f / static_cast<float>(source_rect.size.x), 1.0f / static_cast<float>(source_rect.size.y) };
             float pixel_delta[2] = { 1.0f / static_cast<float>(dest_rect.size.x), 1.0f / static_cast<float>(dest_rect.size.y) };
 
-            glUniform2fv(texel_delta_upscaled_loc_, 1, texel_delta);
-            glUniform2fv(pixel_delta_upscaled_loc_, 1, pixel_delta);
+            if (texel_delta_upscaled_loc_ >= 0) {
+                glUniform2fv(texel_delta_upscaled_loc_, 1, texel_delta);
+            }
+            if (pixel_delta_upscaled_loc_ >= 0) {
+                glUniform2fv(pixel_delta_upscaled_loc_, 1, pixel_delta);
+            }
 #if EKA2L1_PLATFORM(WEB)
             upload_web_swizzle(upscaled_tex_swizzle_loc, draw_texture);
 #endif
@@ -2346,6 +2408,7 @@ namespace eka2l1::drivers {
     }
 
     std::string ogl_graphics_driver::get_active_upscale_shader() const {
+        std::lock_guard<std::mutex> lock(upscale_shader_mutex_);
         return active_upscale_shader_;
     }
 }
