@@ -2241,6 +2241,24 @@ namespace eka2l1 {
             && impl->get_io_system()->exist(eka2l1::guest_path{u"Z:\\sys\\bin\\qikctl.dll"});
     }
 
+    bool system::is_touch_device_active() {
+        const epocver ver = impl->get_symbian_version_use();
+        if (ver >= epocver::epoc94) {
+            return true;
+        }
+        if (is_uiq_2_device_active() || is_uiq_3_device_active()) {
+            return true;
+        }
+        if (ver == epocver::epoc7) {
+            auto *io = impl->get_io_system();
+            if (io && (io->exist(eka2l1::guest_path{ u"Z:\\system\\install\\series90v10.sis" })
+                || io->exist(eka2l1::guest_path{ u"Z:\\system\\install\\series90v11.sis" }))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     drive_number system::get_default_install_drive() {
         // Series 80 and UIQ 3 phones mount their memory card as D:.
         return (is_s80_device_active() || is_uiq_3_device_active()) ? drive_d : drive_e;
