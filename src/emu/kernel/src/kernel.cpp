@@ -1506,6 +1506,8 @@ namespace eka2l1 {
     }
 
     bool kernel_system::map_rom(const mem::vm_address addr, const host_path &path) {
+        unmap_rom();
+
         const std::size_t rom_size = common::file_size(eka2l1::host_path{path});
 
         // The multiple model needs padding before an unaligned ROM base.

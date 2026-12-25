@@ -150,7 +150,8 @@ def parse_rom_layout(rom_data: bytes) -> RomLayout:
     ]
     # Include the EKA2 ROM Exception Search Table (rom_header offset 188) in Tier 0:
     # EUser binary-searches it on every Symbian TRAP/Leave unwind from ROM code.
-    if len(rom_data) >= 196:
+    # On EKA1 (rom_base == 0x50000000), offset 188 is display size_y, not an exception table.
+    if rom_base != 0x50000000 and len(rom_data) >= 196:
         (exc_tab_addr,) = struct.unpack_from("<I", rom_data, 188)
         exc_off = exc_tab_addr - rom_base
         if 512 <= exc_off and exc_off + 4 <= len(rom_data):
@@ -814,13 +815,18 @@ def rom_entry_locality_tier(rel_lower: str, size: int = 0) -> int:
 
 
 def build_rom_entry_meta_table(layout: RomLayout, level: int = 6) -> Tuple[bytes, int, int]:
-    """Build DEFLATE-compressed CheckedUid + E32Image SID cache for all SYM.ROM entries."""
-    records: List[Tuple[int, int, int, int, int, int]] = []
-    seen_addrs: set[int] = set()
+    """Build DEFLATE-compressed CheckedUid + E32Image SID cache for all non-empty SYM.ROM entries."""
+    best_by_addr: Dict[int, RomFileSpan] = {}
     for span in layout.files.values():
-        if span.addr_lin in seen_addrs:
+        if span.size == 0:
             continue
-        seen_addrs.add(span.addr_lin)
+        prev = best_by_addr.get(span.addr_lin)
+        if prev is None or span.size > prev.size:
+            best_by_addr[span.addr_lin] = span
+
+    records: List[Tuple[int, int, int, int, int, int]] = []
+    for addr_lin in sorted(best_by_addr):
+        span = best_by_addr[addr_lin]
         data = span.data
         u1 = u2 = u3 = 0xDEADBEEF
         sid = 0
@@ -841,9 +847,8 @@ def build_rom_entry_meta_table(layout: RomLayout, level: int = 6) -> Tuple[bytes
                     if ((eflags >> 24) & 0xF) == 2:
                         (sid,) = struct.unpack_from("<I", data, 128)
                         mflags |= 2
-        records.append((span.addr_lin, u1, u2, u3, sid, mflags))
+        records.append((addr_lin, u1, u2, u3, sid, mflags))
 
-    records.sort(key=lambda r: r[0])
     raw = bytearray(struct.pack("<I", len(records)))
     for rec in records:
         raw.extend(struct.pack("<IIIIII", *rec))

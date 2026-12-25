@@ -3568,6 +3568,10 @@ namespace eka2l1::dispatch {
         static constexpr std::int32_t RELOCATE_INDICES_THRESHOLD = 200;
 
         if (ctx->binded_element_array_buffer_handle_ == 0) {
+            if (!kern->get_memory_system()->ensure_rom_range(indices_ptr, size_ibuffer)) {
+                controller.push_error(ctx, GL_INVALID_VALUE);
+                return;
+            }
             indicies_data_raw = reinterpret_cast<std::uint8_t*>(kern->crr_process()->get_ptr_on_addr_space(indices_ptr));
  
             if (indicies_data_raw) {

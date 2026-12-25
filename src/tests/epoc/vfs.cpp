@@ -1063,6 +1063,45 @@ TEST_CASE("seekable_rom_demand_paging_and_cached_metadata", "vfs") {
             REQUIRE(std::memcmp(cross_host, raw_rom.data() + (cross_addr - rom_base), 8) == 0);
         }
 
+        // Typed ptr<Struct>::get(mem) straddling an unpaged ROM chunk boundary must materialize
+        // the entire sizeof(Struct) span across both chunks automatically (no trailing zeroes).
+        struct cross_chunk_blob {
+            std::uint8_t bytes[32];
+        };
+        ctrl->clear_rom_pager();
+        pager->unbind_target();
+        std::memset(rom_buf, 0, raw_rom.size());
+        pager->bind_target(static_cast<std::uint8_t *>(rom_buf), raw_rom.size());
+        ctrl->set_rom_pager(rom_base, static_cast<const std::uint8_t *>(rom_buf), raw_rom.size(),
+            pager->chunk_shift(), pager->loaded_bits(), pager->chunk_count(), pager);
+        REQUIRE(pager->chunks_loaded_count() == 0);
+        REQUIRE(pager->compressed_bytes_read() == 0);
+
+        const std::uint32_t struct_cross_addr = rom_base + 4096U - 8U;
+        const cross_chunk_blob *typed_ptr = eka2l1::ptr<cross_chunk_blob>(struct_cross_addr).get(&mem);
+        REQUIRE(typed_ptr != nullptr);
+        REQUIRE(std::memcmp(typed_ptr->bytes, raw_rom.data() + (struct_cross_addr - rom_base), sizeof(cross_chunk_blob)) == 0);
+        REQUIRE(pager->chunks_loaded_count() == 2);
+
+        // Pre-bound load_rom_from_pager populates target_buf_ directly in a single pass with zero
+        // duplicate reads when the header/directory chunks are read afterwards via MMU.
+        ctrl->clear_rom_pager();
+        pager->unbind_target();
+        std::memset(rom_buf, 0, raw_rom.size());
+        pager->bind_target(static_cast<std::uint8_t *>(rom_buf), raw_rom.size());
+        ctrl->set_rom_pager(rom_base, static_cast<const std::uint8_t *>(rom_buf), raw_rom.size(),
+            pager->chunk_shift(), pager->loaded_bits(), pager->chunk_count(), pager);
+        auto prebound_rom = eka2l1::loader::load_rom_from_pager(pager.get());
+        REQUIRE(prebound_rom.has_value());
+        const std::uint32_t loaded_after_dir = pager->chunks_loaded_count();
+        const std::uint64_t comp_after_dir = pager->compressed_bytes_read();
+        REQUIRE(loaded_after_dir > 0);
+        std::vector<std::uint8_t> hdr_check(512);
+        REQUIRE(mem.read(rom_base, hdr_check.data(), static_cast<std::uint32_t>(hdr_check.size())));
+        REQUIRE(std::memcmp(hdr_check.data(), raw_rom.data(), 512) == 0);
+        REQUIRE(pager->chunks_loaded_count() == loaded_after_dir);
+        REQUIRE(pager->compressed_bytes_read() == comp_after_dir);
+
         std::vector<std::uint8_t> buf_check(9000);
         REQUIRE(mem.read(ff_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
         REQUIRE(buf_check == ff_pad);
@@ -1070,6 +1109,11 @@ TEST_CASE("seekable_rom_demand_paging_and_cached_metadata", "vfs") {
         REQUIRE(buf_check == zero_pad);
         REQUIRE(mem.read(store_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
         REQUIRE(buf_check == store_blob);
+        // Second multi-chunk read hits the lock-free multi-chunk fast path with zero additional reads.
+        const std::uint64_t comp_before_repeat = pager->compressed_bytes_read();
+        REQUIRE(mem.read(store_ent->address_lin, buf_check.data(), static_cast<std::uint32_t>(buf_check.size())));
+        REQUIRE(buf_check == store_blob);
+        REQUIRE(pager->compressed_bytes_read() == comp_before_repeat);
 
         const auto raw_hot = io.get_raw_path(eka2l1::guest_path{u"Z:\\sys\\bin\\hot_span.bin"});
         REQUIRE(raw_hot.has_value());

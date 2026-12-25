@@ -178,11 +178,16 @@ namespace eka2l1::mem {
             const std::uint64_t ov_end = req_end - rom_start;
             const std::uint32_t first_chunk = static_cast<std::uint32_t>(ov_start >> rom_pager_chunk_shift_);
             const std::uint32_t last_chunk = static_cast<std::uint32_t>((ov_end - 1) >> rom_pager_chunk_shift_);
-            if (first_chunk == last_chunk) {
-                if ((rom_pager_loaded_bits_[first_chunk >> 6].load(std::memory_order_acquire)
-                        & (1ULL << (first_chunk & 63))) != 0) {
-                    return true;
+            bool all_loaded = true;
+            for (std::uint32_t ci = first_chunk; ci <= last_chunk; ++ci) {
+                if ((rom_pager_loaded_bits_[ci >> 6].load(std::memory_order_acquire)
+                        & (1ULL << (ci & 63))) == 0) {
+                    all_loaded = false;
+                    break;
                 }
+            }
+            if (all_loaded) {
+                return true;
             }
             return rom_pager_->ensure_chunks(first_chunk, last_chunk);
         }

@@ -396,6 +396,17 @@ namespace eka2l1 {
                 return block + ss->bitmap_data_header_size();
             }
 
+            if (block && ss && header_.bitmap_size >= header_.header_len) {
+                if (kernel_system *kern = ss->get_kernel_object_owner()) {
+                    if (memory_system *mem = kern->get_memory_system()) {
+                        const std::size_t sz = data_size();
+                        if (sz > 0 && !mem->ensure_rom_host_range(block, sz)) {
+                            return nullptr;
+                        }
+                    }
+                }
+            }
+
             return block;
         }
 

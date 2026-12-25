@@ -1018,9 +1018,11 @@ namespace eka2l1::hle {
                         // another address to that entry point's DLL ref table. Each is 4 bytes
                         entry_point = ref_table->rom_img_headers_ref[i * 2];
                     } else {
-                        mem_->ensure_rom_range(ref_table->rom_img_headers_ref[i], sizeof(loader::rom_image_header));
                         ref_header = eka2l1::ptr<loader::rom_image_header>(ref_table->rom_img_headers_ref[i])
                                          .get(mem_);
+                        if (!ref_header) {
+                            continue;
+                        }
 
                         entry_point = ref_header->entry_point;
                     }
@@ -1042,8 +1044,13 @@ namespace eka2l1::hle {
                             const address back_start = (entry_point > MAX_BACK_TRACE * 2 * sizeof(address))
                                 ? (entry_point - MAX_BACK_TRACE * 2 * sizeof(address))
                                 : 0;
-                            mem_->ensure_rom_range(back_start, (entry_point - back_start) + sizeof(address));
+                            if (!mem_->ensure_rom_range(back_start, (entry_point - back_start) + sizeof(address))) {
+                                continue;
+                            }
                             address *the_word = eka2l1::ptr<address>(entry_point).get(mem_);
+                            if (!the_word) {
+                                continue;
+                            }
 
                             std::uint32_t traced = 0;
 
@@ -1075,12 +1082,22 @@ namespace eka2l1::hle {
                         }
 
                         if (romimg_addr != 0) {
-                            mem_->ensure_rom_range(romimg_addr, sizeof(loader::rom_image_header));
+                            if (!mem_->ensure_rom_range(romimg_addr, sizeof(loader::rom_image_header))) {
+                                continue;
+                            }
+                            std::uint8_t *romimg_ptr = eka2l1::ptr<std::uint8_t>(romimg_addr).get(mem_);
+                            if (!romimg_ptr) {
+                                continue;
+                            }
                             // TODO: Supply right size. The loader doesn't care about size right now
-                            common::ro_buf_stream buf_stream(eka2l1::ptr<std::uint8_t>(romimg_addr).get(mem_), 0xFFFF);
+                            common::ro_buf_stream buf_stream(romimg_ptr, 0xFFFF);
 
                             // Load new romimage and add dependency
-                            loader::romimg rimg = *loader::parse_romimg(reinterpret_cast<common::ro_stream *>(&buf_stream), mem_, kern_->get_epoc_version());
+                            std::optional<loader::romimg> parsed_dep = loader::parse_romimg(reinterpret_cast<common::ro_stream *>(&buf_stream), mem_, kern_->get_epoc_version());
+                            if (!parsed_dep.has_value()) {
+                                continue;
+                            }
+                            loader::romimg &rimg = *parsed_dep;
                             guest_path path_to_dll;
 
                             for (std::size_t i = 0; i < search_paths.size(); i++) {
@@ -1291,6 +1308,9 @@ namespace eka2l1::hle {
             break;
         }
 
+        if (stub && !mem_->ensure_rom_range(stub & ~1, sizeof(std::uint32_t))) {
+            return;
+        }
         const std::uint32_t *stub_code = stub ? reinterpret_cast<const std::uint32_t *>(mem_->get_real_pointer(stub & ~1)) : nullptr;
         if (!stub_code || (*stub_code != BELLE_FP2_MUTEX_WAIT_SVC)) {
             return;

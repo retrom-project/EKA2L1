@@ -694,6 +694,7 @@ namespace eka2l1::loader {
             loaded_bits_[i].store(0, std::memory_order_relaxed);
         }
         chunks_loaded_.store(0, std::memory_order_relaxed);
+        compressed_bytes_read_.store(0, std::memory_order_relaxed);
     }
 
     void paged_rom::unbind_target() {

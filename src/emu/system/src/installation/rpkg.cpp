@@ -110,6 +110,9 @@ namespace eka2l1::loader {
             if (!pager) {
                 return false;
             }
+            if (pager->rom_base() != 0 && pager->rom_base() != loader::EKA1_ROM_BASE) {
+                return true;
+            }
             rom_parse = load_rom_from_pager(pager.get());
         } else if (is_gzip_file(path)) {
             void *buf = nullptr;

@@ -428,6 +428,72 @@ class RepackFirmwareTest(unittest.TestCase):
         euser_data_off = struct.unpack_from("<QII", seekable, idx_off + euser_chunk * 16)[0]
         self.assertLess(exc_data_off, euser_data_off)
 
+    def test_eka1_header_and_zero_byte_meta_alias_safety(self) -> None:
+        import zlib as _zlib
+        # 1. EKA1 (rom_base == 0x50000000): offset 188 is display size_y, never an exception table.
+        eka1_rom = bytearray(build_synthetic_rom({
+            "sys/bin/euser.dll": b"EKA1_EUSER_" * 1500,
+        }))
+        # Patch rom_base from 0x80000000 to 0x50000000 and adjust header/dir pointers accordingly.
+        old_base = 0x80000000
+        new_base = 0x50000000
+        delta = new_base - old_base
+        struct.pack_into("<I", eka1_rom, 140, new_base)
+        rdl_addr = struct.unpack_from("<I", eka1_rom, 148)[0] + delta
+        struct.pack_into("<I", eka1_rom, 148, rdl_addr)
+        rdl_off = rdl_addr - new_base
+        (num_roots,) = struct.unpack_from("<I", eka1_rom, rdl_off)
+        visited: set[int] = set()
+        def rebase_dir(doff: int) -> None:
+            if doff in visited or doff < 0 or doff + 4 > len(eka1_rom):
+                return
+            visited.add(doff)
+            (dsize,) = struct.unpack_from("<I", eka1_rom, doff)
+            pos = doff + 4
+            end = min(len(eka1_rom), doff + dsize)
+            while pos < end and pos + 10 <= len(eka1_rom):
+                esz, eaddr, attrib, nlen = struct.unpack_from("<IIBB", eka1_rom, pos)
+                struct.pack_into("<I", eka1_rom, pos + 4, eaddr + delta)
+                pos += 10 + nlen * 2
+                if pos % 4 != 0:
+                    pos += 2
+                if attrib & 0x10:
+                    rebase_dir((eaddr + delta) - new_base)
+        for i in range(num_roots):
+            off = rdl_off + 4 + i * 8
+            hw, daddr = struct.unpack_from("<II", eka1_rom, off)
+            struct.pack_into("<II", eka1_rom, off, hw, daddr + delta)
+            rebase_dir((daddr + delta) - new_base)
+
+        # Put a value at offset 188 that would have landed inside ROM if offset 188 were parsed on EKA1.
+        fake_exc_off = 4096
+        struct.pack_into("<I", eka1_rom, fake_exc_off, 16)
+        struct.pack_into("<I", eka1_rom, 188, new_base + fake_exc_off)
+        eka1_layout = rf.parse_rom_layout(bytes(eka1_rom))
+        self.assertFalse(any(start == fake_exc_off for start, _ in eka1_layout.dir_spans))
+
+        # 2. A 0-byte ROM entry sharing addr_lin with a non-empty CheckedUid entry must never clobber it.
+        u1, u2, u3 = 0x10000079, 0x1000008D, 0x20003333
+        body = bytearray(256)
+        struct.pack_into("<IIII", body, 0, u1, u2, u3, rf._checked_uid_crc(u1, u2, u3))
+        shared_addr = 0x80002000
+        layout = rf.RomLayout(
+            rom_base=0x80000000,
+            rom_size=65536,
+            dir_spans=[(0, 512)],
+            files={
+                "sys/bin/empty_marker.dat": rf.RomFileSpan("sys/bin/empty_marker.dat", "sys/bin/empty_marker.dat", shared_addr, 0x2000, 0, b""),
+                "sys/bin/real_app.dll": rf.RomFileSpan("sys/bin/real_app.dll", "sys/bin/real_app.dll", shared_addr, 0x2000, len(body), bytes(body)),
+            },
+        )
+        meta_comp, meta_raw_sz, meta_cnt = rf.build_rom_entry_meta_table(layout)
+        self.assertEqual(meta_cnt, 1)
+        meta_raw = _zlib.decompress(meta_comp, -_zlib.MAX_WBITS)
+        self.assertEqual(len(meta_raw), meta_raw_sz)
+        rec = struct.unpack_from("<IIIIII", meta_raw, 4)
+        self.assertEqual(rec[:4], (shared_addr, u1, u2, u3))
+        self.assertEqual(rec[5] & 1, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

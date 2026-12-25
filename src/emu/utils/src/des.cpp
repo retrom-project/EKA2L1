@@ -34,6 +34,9 @@ namespace eka2l1::epoc {
         case buf:
         case ptr:
         case ptr_to_buf: {
+            if (!ensure_rom_host_range_for_process(pr, this, sizeof(des<std::uint8_t>))) {
+                return 0;
+            }
             auto *base = reinterpret_cast<des<std::uint8_t> *>(this);
             return base->max_length;
         }
@@ -75,14 +78,18 @@ namespace eka2l1::epoc {
 
         switch (dtype) {
         case ptr_const: {
-            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_desc<std::uint8_t>));
+            if (!ensure_rom_host_range_for_process(pr, this, sizeof(ptr_desc<std::uint8_t>))) {
+                return nullptr;
+            }
             ptr_desc<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
             raw = des->data.cast<void>().get(pr);
             break;
         }
 
         case ptr: {
-            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>));
+            if (!ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>))) {
+                return nullptr;
+            }
             ptr_des<std::uint8_t> *des = reinterpret_cast<decltype(des)>(this);
             raw = des->data.cast<void>().get(pr);
             break;
@@ -101,7 +108,9 @@ namespace eka2l1::epoc {
         }
 
         case ptr_to_buf: {
-            ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>));
+            if (!ensure_rom_host_range_for_process(pr, this, sizeof(ptr_des<std::uint8_t>))) {
+                return nullptr;
+            }
             ptr_des<std::uint8_t> *pbuf = reinterpret_cast<decltype(pbuf)>(this);
             buf_desc<std::uint8_t> *hbufc = pbuf->data.cast<buf_desc<std::uint8_t>>().get(pr);
             if (!hbufc) {
@@ -117,8 +126,8 @@ namespace eka2l1::epoc {
 
         if (raw && pr) {
             const std::size_t len = static_cast<std::size_t>(get_length()) * (elem_size ? elem_size : 1);
-            if (len > 0) {
-                ensure_rom_host_range_for_process(pr, raw, len);
+            if (len > 0 && !ensure_rom_host_range_for_process(pr, raw, len)) {
+                return nullptr;
             }
         }
 

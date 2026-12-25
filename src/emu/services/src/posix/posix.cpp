@@ -95,6 +95,14 @@ namespace eka2l1 {
                 return false;
             }
 
+            if (kernel_system *kern = process->get_kernel_object_owner()) {
+                if (memory_system *mem = kern->get_memory_system()) {
+                    if (!mem->ensure_rom_range(start, size)) {
+                        return false;
+                    }
+                }
+            }
+
             auto *first = reinterpret_cast<std::uint8_t *>(process->get_ptr_on_addr_space(start));
             auto *last = reinterpret_cast<std::uint8_t *>(process->get_ptr_on_addr_space(
                 start + static_cast<address>(size - 1)));

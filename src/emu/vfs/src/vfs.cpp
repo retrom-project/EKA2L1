@@ -1914,13 +1914,21 @@ namespace eka2l1 {
                         extra.time = rtime;
                         extra.in_archive = false;
                         if (!extra.is_dir && rom_cache && !rom_cache->entry_meta.empty()) {
-                            const auto mit = rom_cache->entry_meta.find(rent.address_lin);
-                            if (mit != rom_cache->entry_meta.end()) {
+                            if (rent.size == 0) {
                                 extra.uid_cached = true;
-                                extra.has_valid_uid = mit->second.has_valid_checked_uid;
-                                extra.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                                extra.has_valid_uid = false;
+                                extra.cached_uids = { 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF };
                                 extra.sid_cached = true;
-                                extra.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                                extra.cached_sid = 0;
+                            } else {
+                                const auto mit = rom_cache->entry_meta.find(rent.address_lin);
+                                if (mit != rom_cache->entry_meta.end()) {
+                                    extra.uid_cached = true;
+                                    extra.has_valid_uid = mit->second.has_valid_checked_uid;
+                                    extra.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                                    extra.sid_cached = true;
+                                    extra.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                                }
                             }
                         }
                         merged.push_back(std::move(extra));
@@ -1953,12 +1961,19 @@ namespace eka2l1 {
                 info.last_write = rom_timestamp();
                 info.attribute = drv_attrib;
                 if (rom_cache && !rom_cache->entry_meta.empty()) {
-                    const auto mit = rom_cache->entry_meta.find(entry->address_lin);
-                    if (mit != rom_cache->entry_meta.end()) {
+                    if (entry->size == 0) {
                         info.has_cached_uids = true;
-                        info.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                        info.cached_uids = { 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF };
                         info.has_cached_sid = true;
-                        info.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                        info.cached_sid = 0;
+                    } else {
+                        const auto mit = rom_cache->entry_meta.find(entry->address_lin);
+                        if (mit != rom_cache->entry_meta.end()) {
+                            info.has_cached_uids = true;
+                            info.cached_uids = { mit->second.uids[0], mit->second.uids[1], mit->second.uids[2] };
+                            info.has_cached_sid = true;
+                            info.cached_sid = mit->second.has_e32_sid ? mit->second.secure_id : 0;
+                        }
                     }
                 }
                 return info;

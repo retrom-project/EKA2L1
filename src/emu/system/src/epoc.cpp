@@ -1179,17 +1179,40 @@ namespace eka2l1 {
                 return false;
             }
 
+            // Bind the ROM backing buffer before walking the ROM directory tree whenever the
+            // EKA2ROM1 header provides rom_base so header/directory chunks materialize directly
+            // into rom_map_ once instead of thrashing scratch_chunk_buf_ and re-inflating later.
+            const address hint_base = pager->rom_base();
+            bool premapped = false;
+            if (hint_base != 0) {
+                if (!kern_->map_rom_paged(hint_base, pager)) {
+                    LOG_ERROR(SYSTEM, "Seekable ROM initial mapping failed at 0x{:X}: {}", hint_base, actual_path);
+                    return false;
+                }
+                premapped = true;
+            }
+
             std::optional<loader::rom> romf_res = loader::load_rom_from_pager(pager.get());
             if (!romf_res) {
+                if (premapped) {
+                    kern_->unmap_rom();
+                }
                 LOG_ERROR(SYSTEM, "Seekable ROM directory parse failed: {}", actual_path);
                 return false;
             }
 
             romf_ = std::move(*romf_res);
 
+            if (!premapped || romf_.header.rom_base != hint_base) {
+                if (!kern_->map_rom_paged(romf_.header.rom_base, pager)) {
+                    return false;
+                }
+            }
+
             if (!rom_fs_id_.has_value()) {
                 auto current_device = dvcmngr_->get_current();
                 if (!current_device) {
+                    kern_->unmap_rom();
                     return false;
                 }
 
@@ -1199,7 +1222,7 @@ namespace eka2l1 {
                 rom_fs_id_ = io_->add_filesystem(rom_fs);
             }
 
-            return kern_->map_rom_paged(romf_.header.rom_base, std::move(pager));
+            return true;
         }
 
         const bool via_pointer = (actual_path != path);

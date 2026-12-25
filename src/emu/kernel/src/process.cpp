@@ -740,14 +740,31 @@ namespace eka2l1 {
         return pr->get_ptr_on_addr_space(addr);
     }
 
-    void ensure_rom_host_range_for_process(kernel::process *pr, const void *host_ptr, std::size_t length) {
+    void *get_raw_pointer_range(kernel::process *pr, address addr, std::size_t length) {
+        if (!pr) {
+            return nullptr;
+        }
+        if (length > 1) {
+            if (kernel_system *kern = pr->get_kernel_object_owner()) {
+                if (memory_system *mem = kern->get_memory_system()) {
+                    if (!mem->ensure_rom_range(addr, length)) {
+                        return nullptr;
+                    }
+                }
+            }
+        }
+        return pr->get_ptr_on_addr_space(addr);
+    }
+
+    bool ensure_rom_host_range_for_process(kernel::process *pr, const void *host_ptr, std::size_t length) {
         if (!pr || !host_ptr || length == 0) {
-            return;
+            return true;
         }
         if (kernel_system *kern = pr->get_kernel_object_owner()) {
             if (memory_system *mem = kern->get_memory_system()) {
-                mem->ensure_rom_host_range(host_ptr, length);
+                return mem->ensure_rom_host_range(host_ptr, length);
             }
         }
+        return true;
     }
 }

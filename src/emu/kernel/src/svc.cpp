@@ -984,8 +984,13 @@ namespace eka2l1::epoc {
         }
 
         if (size_of_work > 0) {
+            if (!client_ptr) {
+                return epoc::error_bad_descriptor;
+            }
             const void *src_ptr = read ? (client_ptr + start_offset) : info_host_ptr;
-            kern->get_memory_system()->ensure_rom_host_range(src_ptr, raw_size_of_work);
+            if (!kern->get_memory_system()->ensure_rom_host_range(src_ptr, raw_size_of_work)) {
+                return epoc::error_bad_descriptor;
+            }
             std::memcpy(read ? info_host_ptr : (client_ptr + start_offset), src_ptr, raw_size_of_work);
         }
         return (read ? static_cast<std::int32_t>(size_of_work) : epoc::error_none);
@@ -3297,6 +3302,9 @@ namespace eka2l1::epoc {
             // Fall through to the instruction cache flush below: four bytes is exactly
             // one ARM instruction, and patching one is what this command is for.
         } else {
+            if (!kern->get_memory_system()->ensure_rom_range(addr, len)) {
+                return epoc::error_general;
+            }
             std::uint8_t *dest_of_operate = reinterpret_cast<std::uint8_t *>(process_to_operate->get_ptr_on_addr_space(addr));
 
             if (!dest_of_operate) {
@@ -3305,6 +3313,9 @@ namespace eka2l1::epoc {
             }
 
             if (is_write) {
+                if (!kern->get_memory_system()->ensure_rom_host_range(buf_ptr, len)) {
+                    return epoc::error_general;
+                }
                 std::memcpy(dest_of_operate, buf_ptr, len);
             } else {
                 std::memcpy(buf_ptr, dest_of_operate, len);
