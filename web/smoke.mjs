@@ -17,7 +17,13 @@ async function loadBrowserHelpers() {
     return import(pathToFileURL(path.resolve(process.env.PLAYWRIGHT_BROWSER_HELPER)).href);
   }
   const require = createRequire(import.meta.url);
-  const { chromium } = require("playwright");
+  const searchPaths = (process.env.NODE_PATH || "")
+    .split(path.delimiter)
+    .filter(Boolean);
+  const resolved = searchPaths.length > 0
+    ? require.resolve("playwright", { paths: searchPaths })
+    : require.resolve("playwright");
+  const { chromium } = require(resolved);
   return {
     async launchBrowser({ gpu = "auto" } = {}) {
       const args = [
@@ -28,7 +34,13 @@ async function loadBrowserHelpers() {
       if (gpu === "swiftshader") {
         args.push("--use-gl=angle", "--use-angle=swiftshader");
       }
-      const browser = await chromium.launch({ headless: true, args });
+      const browser = await chromium.launch({
+        headless: true,
+        args,
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+          ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+          : {}),
+      });
       return {
         browser,
         gpuMode: gpu,
